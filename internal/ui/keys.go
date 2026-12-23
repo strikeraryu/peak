@@ -1,0 +1,199 @@
+package ui
+
+import "strings"
+
+// Action is a named command. Keys map to actions; the config can override
+// the keys for any action.
+type Action string
+
+const (
+	aQuit         Action = "quit"
+	aHelp         Action = "help"
+	aSummary      Action = "summary"
+	aStream       Action = "all_files"
+	aFocus        Action = "focus"
+	aWiden        Action = "widen"
+	aLayout       Action = "diff_layout"
+	aReviewed     Action = "reviewed"
+	aAttention    Action = "needs_attention"
+	aClearState   Action = "clear_state"
+	aHideReviewed Action = "toggle_reviewed_section"
+	aAsk          Action = "ask"
+	aComments     Action = "comments"
+	aToggleAgent  Action = "toggle_agent_panel"
+	aToggleExpl   Action = "toggle_explorer"
+	aMaximize     Action = "maximize"
+	aFilters      Action = "filters"
+	aCopyPath     Action = "copy_path"
+	aCopyPathLine Action = "copy_path_line"
+	aDown         Action = "down"
+	aUp           Action = "up"
+	aLeft         Action = "left"
+	aRight        Action = "right"
+	aNextPane     Action = "next_pane"
+	aPrevPane     Action = "prev_pane"
+	aPageDown     Action = "page_down"
+	aPageUp       Action = "page_up"
+	aTop          Action = "top"
+	aBottom       Action = "bottom"
+	aNextFile     Action = "next_file"
+	aPrevFile     Action = "prev_file"
+	aNextHunk     Action = "next_hunk"
+	aPrevHunk     Action = "prev_hunk"
+	aFold         Action = "fold"
+	aSelect       Action = "select"
+	aExpand       Action = "expand_context"
+	aComment      Action = "new_comment"
+	aVisual       Action = "visual_select"
+	aRefresh      Action = "refresh_pr"
+	aSubmit       Action = "submit_review"
+	aToComment    Action = "answer_to_comment"
+	aEdit         Action = "edit"
+	aRewrite      Action = "rewrite"
+	aApprove      Action = "approve"
+	aDismiss      Action = "dismiss"
+	aRestore      Action = "restore"
+	aReject       Action = "reject"
+	aRelocate     Action = "relocate"
+	aCancel       Action = "stop_agent"
+	aChatInput    Action = "chat_input"
+	aCopyMessage  Action = "copy_message"
+	aScrollDown   Action = "scroll_down"
+	aScrollUp     Action = "scroll_up"
+	aDelete       Action = "delete"
+	aRepoAccess   Action = "toggle_repo_access"
+	aOpenPR       Action = "open_pr"
+	aRetry        Action = "retry"
+	aSessions     Action = "sessions"
+)
+
+type binding struct {
+	action Action
+	keys   []string
+	help   string
+	group  string
+}
+
+var defaultBindings = []binding{
+	{aSummary, []string{"1"}, "summary page", "View"},
+	{aStream, []string{"2"}, "all files stream", "View"},
+	{aFocus, []string{"f"}, "focus folder / file", "View"},
+	{aWiden, []string{"esc"}, "widen scope one level", "View"},
+	{aLayout, []string{"d"}, "unified / side-by-side", "View"},
+	{aHideReviewed, []string{"t"}, "show / hide Reviewed section", "View"},
+	{aFilters, []string{"F"}, "noise filters", "View"},
+	{aToggleExpl, []string{"E"}, "toggle explorer", "Panels"},
+	{aToggleAgent, []string{"A"}, "toggle agent panel", "Panels"},
+	{aComments, []string{"c"}, "comments", "Panels"},
+	{aMaximize, []string{"z"}, "maximize focused panel", "Panels"},
+	{aNextPane, []string{"tab"}, "next panel", "Panels"},
+	{aPrevPane, []string{"shift+tab"}, "previous panel", "Panels"},
+	{aLeft, []string{"h", "left"}, "panel left / collapse", "Move"},
+	{aRight, []string{"l", "right"}, "panel right / expand", "Move"},
+	{aDown, []string{"j", "down"}, "down", "Move"},
+	{aUp, []string{"k", "up"}, "up", "Move"},
+	{aPageDown, []string{"ctrl+d", "pgdown"}, "half page down", "Move"},
+	{aPageUp, []string{"ctrl+u", "pgup"}, "half page up", "Move"},
+	{aTop, []string{"g", "home"}, "top", "Move"},
+	{aBottom, []string{"G", "end"}, "bottom", "Move"},
+	{aNextFile, []string{"]"}, "next file", "Move"},
+	{aPrevFile, []string{"["}, "previous file", "Move"},
+	{aNextHunk, []string{"}", "n"}, "next hunk", "Move"},
+	{aPrevHunk, []string{"{", "N"}, "previous hunk", "Move"},
+	{aScrollDown, []string{"J", "ctrl+e"}, "scroll answer / detail down", "Move"},
+	{aScrollUp, []string{"K", "ctrl+y"}, "scroll answer / detail up", "Move"},
+	{aSelect, []string{"enter"}, "open / jump", "Move"},
+	{aReviewed, []string{"r"}, "mark reviewed (toggle)", "Review"},
+	{aAttention, []string{"x"}, "needs attention (toggle)", "Review"},
+	{aClearState, []string{"u"}, "clear file state", "Review"},
+	{aFold, []string{" "}, "fold / unfold file", "Review"},
+	{aExpand, []string{"e"}, "expand context around hunk", "Review"},
+	{aCopyPath, []string{"y"}, "copy file path", "Review"},
+	{aCopyPathLine, []string{"Y"}, "copy path:line", "Review"},
+	{aVisual, []string{"v"}, "select a line range", "Review"},
+	{aComment, []string{"m"}, "write a comment here", "Review"},
+	{aRefresh, []string{"R"}, "refresh PR (new commits)", "Review"},
+	{aAsk, []string{"a"}, "ask with @ref to the file / lines / folder", "Agent"},
+	{aChatInput, []string{"i"}, "type a message in the chat", "Agent"},
+	{aToComment, []string{"C"}, "turn the answer into comments", "Agent"},
+	{aCopyMessage, []string{"Y"}, "copy the agent's message (chat panel)", "Agent"},
+	{aRetry, []string{"r"}, "retry a failed / stopped message (chat)", "Agent"},
+	{aCancel, []string{"X"}, "cancel the last request (waiting: removed · running: stopped)", "Agent"},
+	{aRepoAccess, []string{"ctrl+r"}, "toggle agent repo access", "Agent"},
+	{aEdit, []string{"e"}, "edit comment", "Comments"},
+	{aRewrite, []string{"R"}, "ask agent to rewrite", "Comments"},
+	{aApprove, []string{"y"}, "approve / accept rewrite", "Comments"},
+	{aReject, []string{"n"}, "reject rewrite", "Comments"},
+	{aDismiss, []string{"d"}, "dismiss / delete", "Comments"},
+	{aRestore, []string{"u"}, "restore dismissed", "Comments"},
+	{aRelocate, []string{"L"}, "move comment to diff cursor", "Comments"},
+	{aSubmit, []string{"S"}, "submit approved as one review", "Comments"},
+	{aOpenPR, []string{"o"}, "open the PR in the browser", "General"},
+	{aSessions, []string{"ctrl+o"}, "back to session picker", "General"},
+	{aHelp, []string{"?"}, "help", "General"},
+	{aQuit, []string{"q", "ctrl+c"}, "quit (state is saved)", "General"},
+}
+
+// keymap resolves keys to actions. A key can map to several actions; the
+// active panel decides which one applies.
+type keymap struct {
+	byKey    map[string][]Action
+	byAction map[Action][]string
+	help     map[Action]string
+}
+
+func newKeymap(overrides map[string][]string) *keymap {
+	km := &keymap{byKey: map[string][]Action{}, byAction: map[Action][]string{}, help: map[Action]string{}}
+	for _, b := range defaultBindings {
+		keys := b.keys
+		if o, ok := overrides[string(b.action)]; ok && len(o) > 0 {
+			keys = o
+		}
+		km.byAction[b.action] = keys
+		km.help[b.action] = b.help
+		for _, k := range keys {
+			km.byKey[k] = append(km.byKey[k], b.action)
+		}
+	}
+	return km
+}
+
+// is reports whether key is bound to action.
+func (km *keymap) is(key string, a Action) bool {
+	for _, x := range km.byKey[key] {
+		if x == a {
+			return true
+		}
+	}
+	return false
+}
+
+// key returns the primary key for an action, formatted for display.
+func (km *keymap) key(a Action) string {
+	ks := km.byAction[a]
+	if len(ks) == 0 {
+		return "?"
+	}
+	return displayKey(ks[0])
+}
+
+func displayKey(k string) string {
+	switch k {
+	case " ":
+		return "space"
+	case "esc":
+		return "esc"
+	}
+	return strings.ReplaceAll(k, "ctrl+", "^")
+}
+
+// hint renders "key label" pairs for the hint bar.
+func (km *keymap) hint(pairs ...any) string {
+	var parts []string
+	for i := 0; i+1 < len(pairs); i += 2 {
+		a := pairs[i].(Action)
+		label := pairs[i+1].(string)
+		parts = append(parts, sKey.Render(km.key(a))+" "+sDim.Render(label))
+	}
+	return strings.Join(parts, "  ")
+}

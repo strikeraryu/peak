@@ -1,0 +1,556 @@
+package ui
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/charmbracelet/bubbles/textarea"
+	"github.com/charmbracelet/bubbles/textinput"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+
+	"peak/internal/agent"
+	"peak/internal/filter"
+	"peak/internal/session"
+)
+
+// overlay is a modal box drawn over the review screen.
+type overlay interface {
+	update(m *reviewModel, msg tea.KeyMsg) (closed bool, cmd tea.Cmd)
+	view(m *reviewModel, w, h int) []string
+}
+
+func modal(title string, body []string, w int, footer string) []string {
+	inner := w - 4
+	lines := []string{""}
+	for _, l := range body {
+		lines = append(lines, " "+fit(l, inner))
+	}
+	if footer != "" {
+		lines = append(lines, "", " "+fit(sDim.Render(footer), inner))
+	}
+	lines = append(lines, "")
+	return box(title, lines, w, len(lines)+2, true)
+}
+
+// --- help ---
+
+type helpOverlay struct{ scroll int }
+
+func (o *helpOverlay) update(m *reviewModel, msg tea.KeyMsg) (bool, tea.Cmd) {
+	switch msg.String() {
+	case "j", "down":
+		o.scroll++
+	case "k", "up":
+		o.scroll = max(o.scroll-1, 0)
+	case "ctrl+d", "pgdown", " ":
+		o.scroll += 10
+	case "ctrl+u", "pgup":
+		o.scroll = max(o.scroll-10, 0)
+	default:
+		return true, nil
+	}
+	return false, nil
+}
+
+func (o *helpOverlay) view(m *reviewModel, w, h int) []string {
+	groups := []string{"View", "Move", "Review", "Panels", "Agent", "Comments", "General"}
+	var cols [][]string
+	for _, g := range groups {
+		col := []string{sSection.Render(g)}
+		for _, b := range defaultBindings {
+			if b.group != g {
+				continue
+			}
+			keys := m.keys.byAction[b.action]
+			var ks []string
+			for _, k := range keys {
+				ks = append(ks, displayKey(k))
+			}
+			col = append(col, sKey.Render(fmt.Sprintf("%-10s", strings.Join(ks, " ")))+" "+sFg.Render(b.help))
+		}
+		cols = append(cols, col)
+	}
+	bw := min(w-4, 110)
+	colW := (bw - 6) / 2
+	// Two columns: fill left then right.
+	var left, right []string
+	for i, c := range cols {
+		if i%2 == 0 {
+			left = append(left, c...)
+			left = append(left, "")
+		} else {
+			right = append(right, c...)
+			right = append(right, "")
+		}
+	}
+	n := max(len(left), len(right))
+	var body []string
+	body = append(body, sDim.Render("Keys can be remapped in ~/.config/peak/config.toml under [keys], e.g. reviewed = [\"r\", \"space\"]."), "")
+	for i := 0; i < n; i++ {
+		l, r := "", ""
+		if i < len(left) {
+			l = left[i]
+		}
+		if i < len(right) {
+			r = right[i]
+		}
+		body = append(body, fit(l, colW)+"  "+fit(r, colW))
+	}
+	maxH := h - 6
+	o.scroll = clamp(o.scroll, 0, max(len(body)-maxH, 0))
+	end := min(o.scroll+maxH, len(body))
+	return modal("Keys", body[o.scroll:end], bw, "j/k scroll · any other key closes")
+}
+
+// --- filters ---
+
+type filterOverlay struct {
+	sel    int
+	input  textinput.Model
+	adding bool
+}
+
+func newFilterOverlay(m *reviewModel) *filterOverlay {
+	ti := textinput.New()
+	ti.Placeholder = "glob, e.g. **/*.pb.go or migrations/**"
+	ti.Prompt = "glob: "
+	ti.CharLimit = 200
+	return &filterOverlay{input: ti}
+}
+
+func (o *filterOverlay) items(m *reviewModel) int {
+	return len(filter.Presets) + len(m.sess.Filters.Globs)
+}
+
+func (o *filterOverlay) update(m *reviewModel, msg tea.KeyMsg) (bool, tea.Cmd) {
+	f := &m.sess.Filters
+	if o.adding {
+		switch msg.String() {
+		case "enter":
+			g := strings.TrimSpace(o.input.Value())
+			if g != "" {
+				f.Globs = append(f.Globs, g)
+				m.invalidate()
+				m.save()
+			}
+			o.adding = false
+			o.input.SetValue("")
+			o.input.Blur()
+			return false, nil
+		case "esc":
+			o.adding = false
+			o.input.Blur()
+			return false, nil
+		}
+		var cmd tea.Cmd
+		o.input, cmd = o.input.Update(msg)
+		return false, cmd
+	}
+	n := o.items(m)
+	switch msg.String() {
+	case "j", "down":
+		o.sel = clamp(o.sel+1, 0, n-1)
+	case "k", "up":
+		o.sel = clamp(o.sel-1, 0, n-1)
+	case " ", "enter", "x":
+		if o.sel < len(filter.Presets) {
+			name := filter.Presets[o.sel].Name
+			f.Presets[name] = !f.Presets[name]
+			m.invalidate()
+			m.save()
+		}
+	case "a":
+		o.adding = true
+		o.input.Focus()
+		return false, textinput.Blink
+	case "d", "backspace":
+		if i := o.sel - len(filter.Presets); i >= 0 && i < len(f.Globs) {
+			f.Globs = append(f.Globs[:i], f.Globs[i+1:]...)
+			o.sel = clamp(o.sel, 0, o.items(m)-1)
+			m.invalidate()
+			m.save()
+		}
+	case "h":
+		f.ShowHidden = !f.ShowHidden
+		m.invalidate()
+		m.save()
+	case "s":
+		rc := m.cfg.Repo(m.sess.Repo)
+		rc.FilterGlobs = append([]string(nil), f.Globs...)
+		if rc.Path == "" {
+			rc.Path = m.sess.RepoPath
+		}
+		m.cfg.SetRepo(m.sess.Repo, rc)
+		var on []string
+		for _, p := range filter.Presets {
+			if f.Presets[p.Name] {
+				on = append(on, p.Name)
+			}
+		}
+		m.cfg.DefaultPresets = on
+		if err := m.cfg.Save(); err != nil {
+			m.flashErr("could not save config: " + err.Error())
+		} else {
+			m.flash("saved as defaults for " + m.sess.Repo)
+		}
+	case "esc", "q", "F":
+		return true, nil
+	}
+	return false, nil
+}
+
+func (o *filterOverlay) view(m *reviewModel, w, h int) []string {
+	f := m.sess.Filters
+	counts := map[string]int{}
+	for _, file := range m.files {
+		for _, p := range filter.Presets {
+			for _, g := range p.Globs {
+				if filter.Match(g, file.Path()) {
+					counts[p.Name]++
+					break
+				}
+			}
+		}
+		for _, g := range f.Globs {
+			if filter.Match(g, file.Path()) {
+				counts["glob:"+g]++
+			}
+		}
+	}
+	bw := min(w-4, 72)
+	var body []string
+	body = append(body, sSection.Render("Presets"))
+	for i, p := range filter.Presets {
+		check := sDim.Render("[ ]")
+		if f.Presets[p.Name] {
+			check = sGreen.Render("[x]")
+		}
+		cur := "  "
+		if i == o.sel {
+			cur = sAccent.Render("▌ ")
+		}
+		body = append(body, cur+check+" "+fmt.Sprintf("%-16s", p.Label)+sDim.Render(fmt.Sprintf("%3d files  %s", counts[p.Name], trunc(strings.Join(p.Globs[:min(3, len(p.Globs))], " "), bw-40))))
+	}
+	body = append(body, "", sSection.Render("Custom globs"))
+	if len(f.Globs) == 0 {
+		body = append(body, sDim.Render("  none · a to add"))
+	}
+	for i, g := range f.Globs {
+		cur := "  "
+		if len(filter.Presets)+i == o.sel {
+			cur = sAccent.Render("▌ ")
+		}
+		body = append(body, cur+sGreen.Render("[x]")+" "+fmt.Sprintf("%-30s", g)+sDim.Render(fmt.Sprintf("%3d files", counts["glob:"+g])))
+	}
+	if o.adding {
+		body = append(body, "", "  "+o.input.View())
+	}
+	show := "off"
+	if f.ShowHidden {
+		show = "on"
+	}
+	body = append(body, "", sDim.Render(fmt.Sprintf("Hidden files: %d · show them in a FILTERED OUT section: %s", len(m.data.sections[secHidden]), show)))
+	return modal("Noise filters", body, bw, "space toggle · a add glob · d delete · h show hidden · s save as repo default · esc close")
+}
+
+// --- ask with a reference ---
+
+type askOverlay struct {
+	input textinput.Model
+	refs  []session.Ref
+	sel   int
+}
+
+// newAskOverlay offers references to what the reviewer is looking at: the
+// selected range or cursor line, the file, its folder, and the whole PR.
+func newAskOverlay(m *reviewModel) *askOverlay {
+	ti := textinput.New()
+	ti.Prompt = ""
+	ti.Placeholder = "ask about this…"
+	ti.CharLimit = 8000
+	ti.Focus()
+	o := &askOverlay{input: ti}
+	add := func(r session.Ref) {
+		for _, x := range o.refs {
+			if x == r {
+				return
+			}
+		}
+		o.refs = append(o.refs, r)
+	}
+	path := ""
+	if m.focus == paneExplorer && m.expCursor < len(m.erows) {
+		r := m.erows[m.expCursor]
+		switch r.kind {
+		case eFile:
+			path = m.files[r.node.file].Path()
+		case eDir:
+			add(session.Ref{Kind: "dir", Path: r.node.path})
+		}
+	} else if m.view == viewStream && m.cursor < len(m.rows) {
+		r := m.rows[m.cursor]
+		if r.file >= 0 {
+			path = m.files[r.file].Path()
+			// Selected range first, then the cursor line.
+			if m.visual >= 0 && m.visual != m.cursor {
+				a, b := m.visual, m.cursor
+				if a > b {
+					a, b = b, a
+				}
+				s1, l1, ok1 := m.target(m.rows[a])
+				s2, l2, ok2 := m.target(m.rows[b])
+				if ok1 && ok2 && s1 == s2 && m.rows[a].file == r.file && m.rows[b].file == r.file {
+					if l1 > l2 {
+						l1, l2 = l2, l1
+					}
+					add(session.Ref{Kind: "file", Path: path, Start: l1, End: l2, Side: s1})
+				}
+			}
+			if side, line, ok := m.target(r); ok {
+				add(session.Ref{Kind: "file", Path: path, Start: line, Side: side})
+			}
+		}
+	}
+	if path != "" {
+		add(session.Ref{Kind: "file", Path: path})
+		if d := parentDir(path); d != "" {
+			add(session.Ref{Kind: "dir", Path: d})
+		}
+	}
+	if sc := m.sess.Scope(); sc.Kind == "dir" {
+		add(session.Ref{Kind: "dir", Path: sc.Path})
+	}
+	add(session.Ref{Kind: "pr"})
+	return o
+}
+
+func parentDir(p string) string {
+	if i := strings.LastIndex(p, "/"); i > 0 {
+		return p[:i]
+	}
+	return ""
+}
+
+func (o *askOverlay) update(m *reviewModel, msg tea.KeyMsg) (bool, tea.Cmd) {
+	ref := o.refs[o.sel]
+	switch msg.String() {
+	case "esc":
+		return true, nil
+	case "tab":
+		o.sel = (o.sel + 1) % len(o.refs)
+		return false, nil
+	case "shift+tab":
+		o.sel = (o.sel - 1 + len(o.refs)) % len(o.refs)
+		return false, nil
+	case "enter":
+		q := strings.TrimSpace(o.input.Value())
+		if q == "" {
+			return false, nil
+		}
+		m.visual = -1
+		m.ask(&ref, q)
+		return true, m.pump()
+	case "1", "2", "3":
+		if o.input.Value() == "" {
+			i := int(msg.String()[0] - '1')
+			m.visual = -1
+			m.ask(&ref, agent.QuickActions[i].Question)
+			return true, m.pump()
+		}
+	}
+	var cmd tea.Cmd
+	o.input, cmd = o.input.Update(msg)
+	return false, cmd
+}
+
+func (o *askOverlay) view(m *reviewModel, w, h int) []string {
+	bw := min(w-4, 96)
+	var chips []string
+	for i, r := range o.refs {
+		label := r.Label()
+		if width(label) > 44 {
+			label = "@…" + truncLeft(strings.TrimPrefix(label, "@"), 40)
+		}
+		if i == o.sel {
+			chips = append(chips, sChip.Render(label))
+		} else {
+			chips = append(chips, sChipDim.Render(label))
+		}
+	}
+	o.input.Width = bw - 8
+	body := []string{
+		sDim.Render("ref ") + trunc(strings.Join(chips, " "), bw-8),
+		sDim.Render("    tab to change"),
+		"",
+		sAccent.Render("› ") + o.input.View(),
+		"",
+	}
+	if o.input.Value() == "" {
+		body = append(body, sDim.Render("quick: ")+sKey.Render("1")+" explain this   "+sKey.Render("2")+" summarize changes   "+sKey.Render("3")+" find problems", "")
+	}
+	note := "goes into the review chat, which already has the PR, your review.md and everything said so far"
+	if m.runningTurn() != nil {
+		note = "the agent is busy · this will be sent right after the current answer"
+	}
+	body = append(body, sDim.Render(trunc(note, bw-6)))
+	return modal("Ask", body, bw, "enter send · esc cancel")
+}
+
+// --- edit box ---
+
+type editOverlay struct {
+	title  string
+	ta     textarea.Model
+	onSave func(m *reviewModel, text string)
+}
+
+func newEditOverlay(title, text string, onSave func(m *reviewModel, text string)) *editOverlay {
+	ta := textarea.New()
+	ta.SetValue(text)
+	ta.ShowLineNumbers = false
+	ta.CharLimit = 0
+	ta.Prompt = "  "
+	ta.FocusedStyle.CursorLine = lipgloss.NewStyle()
+	ta.Focus()
+	return &editOverlay{title: title, ta: ta, onSave: onSave}
+}
+
+func (o *editOverlay) update(m *reviewModel, msg tea.KeyMsg) (bool, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		return true, nil
+	case "ctrl+s":
+		o.onSave(m, o.ta.Value())
+		return true, nil
+	}
+	var cmd tea.Cmd
+	o.ta, cmd = o.ta.Update(msg)
+	return false, cmd
+}
+
+func (o *editOverlay) view(m *reviewModel, w, h int) []string {
+	bw := min(w-4, 100)
+	o.ta.SetWidth(bw - 6)
+	o.ta.SetHeight(min(max(h/2, 8), 24))
+	body := strings.Split(o.ta.View(), "\n")
+	return modal(o.title, body, bw, "ctrl+s save · esc cancel · markdown supported")
+}
+
+// --- one-line input with presets ---
+
+type inputOverlay struct {
+	title    string
+	prompt   string
+	presets  []string
+	input    textinput.Model
+	onSubmit func(m *reviewModel, s string)
+}
+
+func newInputOverlay(title, prompt string, presets []string, onSubmit func(m *reviewModel, s string)) *inputOverlay {
+	ti := textinput.New()
+	ti.Placeholder = "type an instruction"
+	ti.Prompt = ""
+	ti.CharLimit = 1000
+	ti.Focus()
+	return &inputOverlay{title: title, prompt: prompt, presets: presets, input: ti, onSubmit: onSubmit}
+}
+
+func (o *inputOverlay) update(m *reviewModel, msg tea.KeyMsg) (bool, tea.Cmd) {
+	k := msg.String()
+	switch k {
+	case "esc":
+		return true, nil
+	case "enter":
+		v := strings.TrimSpace(o.input.Value())
+		if v == "" {
+			return false, nil
+		}
+		o.onSubmit(m, v)
+		return true, nil
+	}
+	if o.input.Value() == "" && len(k) == 1 && k[0] >= '1' && k[0] <= '9' {
+		i := int(k[0] - '1')
+		if i < len(o.presets) {
+			o.onSubmit(m, o.presets[i])
+			return true, nil
+		}
+	}
+	var cmd tea.Cmd
+	o.input, cmd = o.input.Update(msg)
+	return false, cmd
+}
+
+func (o *inputOverlay) view(m *reviewModel, w, h int) []string {
+	bw := min(w-4, 80)
+	o.input.Width = bw - 8
+	body := []string{sDim.Render(o.prompt), "", "> " + o.input.View(), ""}
+	if o.input.Value() == "" {
+		for i, p := range o.presets {
+			body = append(body, sKey.Render(fmt.Sprint(i+1))+" "+p)
+		}
+	}
+	return modal(o.title, body, bw, "enter send · esc cancel")
+}
+
+// --- scrollable text ---
+
+type textOverlay struct {
+	title  string
+	text   string
+	scroll int
+}
+
+func (o *textOverlay) update(m *reviewModel, msg tea.KeyMsg) (bool, tea.Cmd) {
+	switch msg.String() {
+	case "j", "down":
+		o.scroll++
+	case "k", "up":
+		o.scroll = max(o.scroll-1, 0)
+	case "ctrl+d", " ", "pgdown":
+		o.scroll += 10
+	case "ctrl+u", "pgup":
+		o.scroll = max(o.scroll-10, 0)
+	case "Y", "y":
+		m.copy(o.text, "text")
+	case "esc", "q", "enter":
+		return true, nil
+	}
+	return false, nil
+}
+
+func (o *textOverlay) view(m *reviewModel, w, h int) []string {
+	bw := min(w-4, 110)
+	lines := m.md.render(o.text, bw-4)
+	maxH := h - 8
+	o.scroll = clamp(o.scroll, 0, max(len(lines)-maxH, 0))
+	end := min(o.scroll+maxH, len(lines))
+	return modal(o.title, lines[o.scroll:end], bw, "j/k scroll · y copy · esc close")
+}
+
+// --- confirm ---
+
+type confirmOverlay struct {
+	title string
+	text  string
+	onYes func(m *reviewModel) tea.Cmd
+}
+
+func (o *confirmOverlay) update(m *reviewModel, msg tea.KeyMsg) (bool, tea.Cmd) {
+	switch msg.String() {
+	case "y", "Y":
+		return true, o.onYes(m)
+	case "n", "N", "esc", "q":
+		return true, nil
+	}
+	return false, nil
+}
+
+func (o *confirmOverlay) view(m *reviewModel, w, h int) []string {
+	bw := min(w-4, 70)
+	var body []string
+	for _, p := range strings.Split(o.text, "\n") {
+		body = append(body, wrapText(p, bw-6)...)
+	}
+	return modal(o.title, body, bw, "y confirm · n cancel")
+}

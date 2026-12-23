@@ -1,0 +1,315 @@
+package ui
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/charmbracelet/bubbles/textinput"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
+
+	"peak/internal/session"
+)
+
+func padLines(lines []string, h int) []string {
+	if len(lines) > h {
+		return lines[:h]
+	}
+	for len(lines) < h {
+		lines = append(lines, "")
+	}
+	return lines
+}
+
+func newChatInput() textinput.Model {
+	ti := textinput.New()
+	ti.Prompt = ""
+	ti.Placeholder = "message the agent…"
+	ti.CharLimit = 8000
+	return ti
+}
+
+func (m *reviewModel) selectedTurn() *session.Turn {
+	ts := m.sess.Chat.Turns
+	if len(ts) == 0 {
+		return nil
+	}
+	m.chatSel = clamp(m.chatSel, 0, len(ts)-1)
+	return ts[m.chatSel]
+}
+
+func (m *reviewModel) agentTitle() string {
+	label := "Chat"
+	// The chat shows its own spinner; the tab shows one only when that
+	// isn't on screen (another tab, or scrolled away).
+	if t := m.runningTurn(); t != nil && !(m.tab == tabChat && m.chatRunVisible) {
+		label = "Chat " + m.spinner()
+	}
+	nc := 0
+	for _, c := range m.sess.Comments {
+		if c.Active() && c.Status != session.CPosted {
+			nc++
+		}
+	}
+	tab := func(t rightTab, s string) string {
+		if m.tab == t {
+			return "[" + s + "]"
+		}
+		return s
+	}
+	return tab(tabChat, label) + " " + tab(tabComments, fmt.Sprintf("Comments %d", nc))
+}
+
+func (m *reviewModel) renderAgentPanel(w, h int) []string {
+	if m.tab == tabComments {
+		return m.renderComments(w, h)
+	}
+	return m.renderChat(w, h)
+}
+
+// chatLines renders the whole conversation and returns the first line of
+// each turn.
+func (m *reviewModel) chatLines(w int) ([]string, []int) {
+	var lines []string
+	var starts []int
+	m.chatRunLine = -1
+	agentName := "claude"
+	if m.sess.Agent == "codex" {
+		agentName = "codex"
+	}
+	for i, t := range m.sess.Chat.Turns {
+		starts = append(starts, len(lines))
+		sel := i == m.chatSel && m.focus == paneAgent
+		bar := " "
+		if sel {
+			bar = sAccent.Render("▌")
+		}
+		add := func(s string) { lines = append(lines, bar+s) }
+
+		// The reviewer's message.
+		who := sAccent2.Bold(true).Render("you")
+		ref := ""
+		if t.Ref != nil && t.Kind != session.KReview {
+			ref = " " + sChipDim.Render(trunc(t.Ref.Label(), w-12))
+		}
+		switch t.Kind {
+		case session.KComments:
+			ref = " " + sChipDim.Render("✎ comments")
+		case session.KRewrite:
+			ref = " " + sChipDim.Render("↻ rewrite "+trunc(t.Ref.Label(), w-24))
+		case session.KReview:
+			ref = " " + sChipDim.Render("opening review")
+		}
+		add(who + ref)
+		for _, l := range wrapText(t.Question, w-4) {
+			add("  " + sFg.Render(l))
+		}
+		add("")
+
+		// The agent's reply.
+		head := sCyan.Bold(true).Render(agentName)
+		switch t.Status {
+		case session.TQueued:
+			if t.Interrupted {
+				add(head + sDim.Render(" · peak closed before this finished; sending it again"))
+			} else {
+				add(head + sDim.Render(" · waiting for the previous message"))
+			}
+		case session.TRunning:
+			act := t.Activity
+			if act == "" {
+				act = "thinking"
+			}
+			el := time.Since(t.StartedAt).Round(time.Second)
+			m.chatRunLine = len(lines)
+			add(head + " " + sAccent.Render(m.spinner()) + sDim.Render(" "+trunc(act, w-22)+fmt.Sprintf(" · %s", el)))
+			if t.Answer != "" {
+				for _, l := range wrapText(t.Answer, w-3) {
+					add(" " + l)
+				}
+				add(sAccent.Render(" ▍"))
+			}
+		case session.TError, session.TCancelled:
+			add(head + sErr.Render(" · "+t.Status) + sDim.Render(" · ") + sKey.Render(m.keys.key(aRetry)) + sDim.Render(" retry"))
+			for _, l := range wrapText(t.Error, w-3) {
+				add(" " + sErr.Render(l))
+			}
+		case session.TDone:
+			add(head)
+			for _, l := range m.md.render(t.Answer, w-1) {
+				add(l)
+			}
+		}
+		lines = append(lines, "")
+	}
+	return lines, starts
+}
+
+func (m *reviewModel) renderChat(w, h int) []string {
+	var top []string
+	model, effort := m.cfg.Agent(m.sess.Agent)
+	if model == "" {
+		model = "default model"
+	}
+	if effort != "" {
+		model += " " + effort
+	}
+	status := sDim.Render(m.sess.Agent + " · " + model)
+	if id := m.sess.Chat.SessionID; id != "" {
+		status += sDim.Render(" · session " + short(id))
+	}
+	if q := m.queuedCount(); q > 0 {
+		status += sDim.Render(fmt.Sprintf(" · %d waiting", q))
+	}
+	top = append(top, fit(status, w), sFaint.Render(strings.Repeat("─", w)))
+
+	// Input area.
+	var bottom []string
+	bottom = append(bottom, sFaint.Render(strings.Repeat("─", w)))
+	if m.typing {
+		m.chatInput.Width = w - 3
+		bottom = append(bottom, sAccent.Render("› ")+m.chatInput.View())
+	} else {
+		bottom = append(bottom, sDim.Render("› ")+sKey.Render(m.keys.key(aChatInput))+sDim.Render(" type · ")+
+			sKey.Render(m.keys.key(aAsk))+sDim.Render(" ask with @ref · ")+sKey.Render(m.keys.key(aToComment))+sDim.Render(" → comments · ")+
+			sKey.Render(m.keys.key(aCopyMessage))+sDim.Render(" copy"))
+	}
+	areaH := h - len(top) - len(bottom)
+	if areaH < 1 {
+		return padLines(top, h)
+	}
+
+	var body []string
+	if len(m.sess.Chat.Turns) == 0 {
+		body = []string{"", sDim.Render(" No messages yet."), "",
+			" " + sKey.Render(m.keys.key(aAsk)) + sDim.Render(" ask about the file, lines or folder"),
+			sDim.Render("   you're on"),
+			" " + sKey.Render(m.keys.key(aChatInput)) + sDim.Render(" just type a message"),
+		}
+	} else {
+		lines, starts := m.chatLines(w)
+		maxScroll := max(len(lines)-areaH, 0)
+		if m.chatFollow {
+			m.chatScroll = maxScroll
+		}
+		if m.chatJump {
+			m.chatScroll = starts[clamp(m.chatSel, 0, len(starts)-1)]
+			m.chatJump = false
+		}
+		m.chatScroll = clamp(m.chatScroll, 0, maxScroll)
+		end := min(m.chatScroll+areaH, len(lines))
+		m.chatPlain = m.chatPlain[:0]
+		for _, l := range lines {
+			m.chatPlain = append(m.chatPlain, ansi.Strip(l))
+		}
+		m.chatStarts = starts
+		m.chatBodyY += len(top)
+		m.chatAreaH = areaH
+		m.chatRunVisible = m.chatRunLine >= m.chatScroll && m.chatRunLine < end
+		for i := m.chatScroll; i < end; i++ {
+			body = append(body, m.highlightChatLine(i, lines[i], w))
+		}
+		if maxScroll > 0 && !m.chatFollow && len(body) > 0 {
+			ind := sDim.Render(fmt.Sprintf(" %d%% ", m.chatScroll*100/maxScroll))
+			body[0] = fit(body[0], w-width(ind)) + ind
+		}
+	}
+	out := append(top, padLines(body, areaH)...)
+	return append(out, bottom...)
+}
+
+// chatKey handles keys in the chat tab.
+func (m *reviewModel) chatKey(k string) (tea.Cmd, bool) {
+	km := m.keys
+	n := len(m.sess.Chat.Turns)
+	t := m.selectedTurn()
+	switch {
+	case km.is(k, aChatInput), km.is(k, aSelect) && t == nil:
+		return m.startTyping(), true
+	case km.is(k, aDown):
+		if m.chatSel >= n-1 {
+			m.chatFollow = true
+		} else {
+			m.chatSel++
+			m.chatFollow, m.chatJump = false, true
+		}
+	case km.is(k, aUp):
+		m.chatSel = clamp(m.chatSel-1, 0, n-1)
+		m.chatFollow, m.chatJump = false, true
+	case km.is(k, aScrollDown):
+		m.chatFollow = false
+		m.chatScroll += 3
+	case km.is(k, aScrollUp):
+		m.chatFollow = false
+		m.chatScroll = max(m.chatScroll-3, 0)
+	case km.is(k, aPageDown):
+		m.chatFollow = false
+		m.chatScroll += m.bodyH() / 2
+	case km.is(k, aPageUp):
+		m.chatFollow = false
+		m.chatScroll = max(m.chatScroll-m.bodyH()/2, 0)
+	case km.is(k, aTop):
+		m.chatFollow = false
+		m.chatSel, m.chatScroll = 0, 0
+	case km.is(k, aBottom):
+		m.chatSel = n - 1
+		m.chatFollow = true
+	case km.is(k, aRetry) && t != nil && (t.Status == session.TError || t.Status == session.TCancelled):
+		return m.retryTurn(t), true
+	case km.is(k, aCancel):
+		if t != nil && (t.Status == session.TQueued || t.Status == session.TRunning) {
+			m.cancelTurn(t)
+		} else {
+			m.cancelLast()
+		}
+	case km.is(k, aSelect):
+		if t != nil && t.Ref != nil && t.Ref.Kind == "file" {
+			if t.Ref.Start > 0 {
+				side := t.Ref.Side
+				m.gotoLine(t.Ref.Path, side, t.Ref.Start)
+			} else {
+				m.gotoFile(m.fileIndex(t.Ref.Path), true)
+			}
+		}
+	default:
+		return nil, false
+	}
+	return nil, true
+}
+
+func (m *reviewModel) startTyping() tea.Cmd {
+	m.showAgent, m.tab, m.focus = true, tabChat, paneAgent
+	m.typing = true
+	m.chatFollow = true
+	return m.chatInput.Focus()
+}
+
+// typingKey handles keys while the chat input has focus.
+func (m *reviewModel) typingKey(msg tea.KeyMsg) tea.Cmd {
+	switch msg.String() {
+	case "esc":
+		m.typing = false
+		m.chatInput.Blur()
+		return nil
+	case "enter":
+		q := strings.TrimSpace(m.chatInput.Value())
+		if q == "" {
+			return nil
+		}
+		m.chatInput.SetValue("")
+		m.enqueue(session.KChat, nil, q, "")
+		return m.pump()
+	}
+	var cmd tea.Cmd
+	m.chatInput, cmd = m.chatInput.Update(msg)
+	return cmd
+}
+
+// agentKey routes keys for the right panel.
+func (m *reviewModel) agentKey(k string) (tea.Cmd, bool) {
+	if m.tab == tabComments {
+		return m.commentsKey(k)
+	}
+	return m.chatKey(k)
+}
