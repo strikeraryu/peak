@@ -6,9 +6,12 @@ import (
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 
-	"peak/internal/agent"
-	"peak/internal/session"
+	"github.com/strikeraryu/peak/internal/agent"
+	"github.com/strikeraryu/peak/internal/session"
 )
 
 // finish fakes the agent replying to the running message.
@@ -155,12 +158,12 @@ func TestChatSelectionAndSpinner(t *testing.T) {
 	m.update(tickMsg{})
 	m.tab, m.chatFollow = tabChat, true
 	m.viewLines()
-	if !m.chatRunVisible || strings.Contains(m.agentTitle(), m.spinner()) {
+	if !m.chatRunVisible || strings.Contains(ansi.Strip(m.agentTitle(false)), m.spinner()) {
 		t.Fatal("tab should not spin while the chat spinner is on screen")
 	}
 	m.tab = tabComments
 	m.viewLines()
-	if !strings.Contains(m.agentTitle(), m.spinner()) {
+	if !strings.Contains(ansi.Strip(m.agentTitle(false)), m.spinner()) {
 		t.Fatal("tab should spin when the chat is not shown")
 	}
 	if strings.Contains(m.renderStatus(), m.spinner()) {
@@ -210,15 +213,15 @@ func TestCancelLast(t *testing.T) {
 	m.enqueue(session.KChat, nil, "two", "")
 	m.enqueue(session.KChat, nil, "three", "")
 	m.focus = paneStream
-	key(m, "X") // newest waiting one goes away
+	key(m, "ctrl+x") // newest waiting one goes away
 	if n := len(m.sess.Chat.Turns); n != 2 || m.sess.Chat.Turns[1].Question != "two" {
 		t.Fatalf("X should remove the last waiting message, have %d", n)
 	}
-	key(m, "X")
+	key(m, "ctrl+x")
 	if len(m.sess.Chat.Turns) != 1 {
 		t.Fatal("X again should remove the next waiting one")
 	}
-	key(m, "X") // now the running one is stopped
+	key(m, "ctrl+x") // now the running one is stopped
 	m.update(turnDoneMsg{id: m.run.id, err: context.Canceled})
 	if m.sess.Chat.Turns[0].Status != session.TCancelled || m.run != nil {
 		t.Fatal("X should stop the running message")
@@ -231,7 +234,7 @@ func TestCommentsNavigation(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		m.sess.Comments = append(m.sess.Comments, &session.Comment{ID: m.sess.NewID("c"), Path: "pkg/cmd/attestation/verify/verify.go", Line: 130, Side: "RIGHT", Body: "x", Status: session.CSuggested})
 	}
-	key(m, "c", "j", "j")
+	key(m, "S", "j", "j")
 	if m.commentSel != 2 {
 		t.Fatalf("j should move down the comments list, at %d", m.commentSel)
 	}
@@ -243,11 +246,333 @@ func TestCommentsNavigation(t *testing.T) {
 	if m.commentSel != 0 {
 		t.Fatal("g should go to the first comment")
 	}
-	// Approving regroups the list but keeps the same comment selected.
+	// Approving moves the comment to APPROVED; the selection goes on to
+	// the comment after it.
 	key(m, "j")
-	id := m.selectedComment().ID
+	next := m.orderedComments()[2].ID
 	key(m, "y")
-	if m.selectedComment().ID != id {
-		t.Fatal("approve should keep the selection on that comment")
+	if m.selectedComment().ID != next {
+		t.Fatal("approve should move on to the next comment")
+	}
+}
+
+func TestEscTwiceStopsAgent(t *testing.T) {
+	m := testModel(t, 200, 50)
+	m.sess.Chat.Turns = nil
+	m.enqueue(session.KChat, nil, "why?", "")
+	m.pump()
+	run := m.runningTurn()
+	if run == nil {
+		t.Fatal("should be running")
+	}
+	m.showAgent, m.tab, m.focus = true, tabChat, paneAgent
+	key(m, "esc")
+	lines := m.viewLines()
+	border := lines[len(lines)-3]
+	x := m.width - m.agentW()
+	if !strings.Contains(ansi.Strip(ansi.Cut(border, x, m.width)), "esc again") || strings.Contains(ansi.Strip(ansi.Cut(border, 0, x)), "esc again") {
+		t.Fatalf("the prompt should be in the Agent panel only: %q", ansi.Strip(border))
+	}
+	if m.focus != paneAgent || !strings.Contains(m.agentNote, "esc again") || run.Status != session.TRunning {
+		t.Fatalf("first esc should only ask: focus %v toast %q", m.focus, m.toast)
+	}
+	key(m, "j", "esc") // another key in between starts over
+	if run.Status != session.TRunning {
+		t.Fatal("esc after another key should ask again, not stop")
+	}
+	key(m, "esc")
+	if !strings.Contains(m.agentNote, "stopping") {
+		t.Fatalf("second esc should stop the agent: %q", m.toast)
+	}
+	// Not running: esc does nothing in the Agent chat.
+	m.update(turnDoneMsg{id: run.ID, err: context.Canceled})
+	key(m, "esc")
+	if m.focus != paneAgent {
+		t.Fatal("esc with nothing running should stay in the chat")
+	}
+}
+
+func TestCommentMessagesStayInPanel(t *testing.T) {
+	m := testModel(t, 200, 50)
+	m.showAgent = true
+	key(m, "S")
+	m.flashAgent("approved · P posts the review")
+	lines := m.viewLines()
+	border := lines[len(lines)-3]
+	x := m.width - m.agentW()
+	if !strings.Contains(ansi.Strip(ansi.Cut(border, x, m.width)), "✓ approved") || strings.Contains(ansi.Strip(ansi.Cut(border, 0, x)), "approved") {
+		t.Fatalf("comment messages belong in the right panel: %q", ansi.Strip(border))
+	}
+	// With the panel hidden they fall back to the general line.
+	key(m, "A", "A")
+	m.agentNote = ""
+	m.flashAgentErr("no approved comments · y approves one")
+	if m.toast == "" || !m.toastErr {
+		t.Fatal("hidden panel: message should use the general line")
+	}
+}
+
+func TestCommentBoxEnterConfirms(t *testing.T) {
+	m := testModel(t, 200, 50)
+	saved := ""
+	o := newEditOverlay("New comment", "", func(m *reviewModel, body string) { saved = body })
+	m.overlay = o
+	send := func(msgs ...tea.KeyMsg) {
+		for _, k := range msgs {
+			m.update(k)
+		}
+	}
+	runes := func(s string) tea.KeyMsg { return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(s)} }
+	shiftEnter, _ := parseExtendedKey("\x1b[27;2;13~") // what the terminal sends for shift+enter
+	send(runes("line one"), shiftEnter, runes("two"), tea.KeyMsg{Type: tea.KeyEnter, Alt: true}, runes("three"), tea.KeyMsg{Type: tea.KeyCtrlJ})
+	if v := o.ta.Value(); v != "line one\ntwo\nthree" {
+		t.Fatalf("shift+enter / ⌥ enter should add lines, ctrl+j shouldn't: %q", v)
+	}
+	// enter asks; n goes back to editing with the text kept.
+	send(tea.KeyMsg{Type: tea.KeyEnter})
+	if !o.confirm || !strings.Contains(ansi.Strip(strings.Join(o.view(m, 200, 50), "\n")), "Save this comment?") {
+		t.Fatal("enter should ask to save")
+	}
+	send(runes("n"))
+	if o.confirm || m.overlay == nil || saved != "" || o.ta.Value() != "line one\ntwo\nthree" {
+		t.Fatal("n should keep editing")
+	}
+	send(tea.KeyMsg{Type: tea.KeyEnter}, runes("y"))
+	if m.overlay != nil || saved != "line one\ntwo\nthree" {
+		t.Fatalf("y should save and close: %q", saved)
+	}
+}
+
+func TestEditCommentFromDiff(t *testing.T) {
+	m := testModel(t, 200, 50)
+	m.focus, m.view = paneStream, viewStream
+	row := -1
+	for i, r := range m.rows {
+		if r.kind == rComment {
+			row = i
+			break
+		}
+	}
+	if row < 0 {
+		t.Fatal("test data needs a comment in the diff")
+	}
+	m.cursor = row
+	if !strings.Contains(hintText(m), "edit comment") {
+		t.Fatalf("hint on a comment: %s", hintText(m))
+	}
+	key(m, "e")
+	o, ok := m.overlay.(*editOverlay)
+	if !ok || !strings.HasPrefix(o.title, "Edit comment") {
+		t.Fatal("e on a comment in the diff should open the comment box")
+	}
+	if o.ta.Value() != m.sess.Comment(m.rows[row].cid).Body {
+		t.Fatal("the box should hold the comment's text")
+	}
+	// Off a comment, e still expands context.
+	m.overlay = nil
+	for i, r := range m.rows {
+		if r.kind == rLine || r.kind == rPair {
+			m.cursor = i
+			break
+		}
+	}
+	key(m, "e")
+	if m.overlay != nil {
+		t.Fatal("e on a code line should expand context, not edit")
+	}
+}
+
+func TestMentionAutocomplete(t *testing.T) {
+	m := testModel(t, 200, 50)
+	m.repoFiles = []string{"README.md", "pkg/cmd/root.go", "internal/authflow/flow.go"}
+	m.startTyping()
+	typeText := func(s string) {
+		for _, r := range s {
+			m.update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+		}
+	}
+	typeText("why does @auth")
+	if len(m.mention.items) == 0 || m.mention.items[0] != "pkg/cmdutil/auth_check.go" {
+		t.Fatalf("PR files should come first: %v", m.mention.items)
+	}
+	found := false
+	for _, it := range m.mention.items {
+		found = found || it == "internal/authflow/flow.go"
+	}
+	if !found {
+		t.Fatalf("other repo files should be suggested too: %v", m.mention.items)
+	}
+	out := ansi.Strip(strings.Join(m.renderAgentPanel(60, 30), "\n"))
+	if !strings.Contains(out, "› pkg/cmdutil/auth_check.go") || !strings.Contains(out, "tab insert") {
+		t.Fatalf("suggestions should show above the input:\n%s", out)
+	}
+	m.update(tea.KeyMsg{Type: tea.KeyTab})
+	if v := m.chatInput.Value(); v != "why does @pkg/cmdutil/auth_check.go " {
+		t.Fatalf("tab should insert the path: %q", v)
+	}
+	if len(m.mention.items) != 0 {
+		t.Fatal("suggestions should close after inserting")
+	}
+	// A folder keeps suggesting what's inside it.
+	typeText("and @verify")
+	m.update(tea.KeyMsg{Type: tea.KeyDown})
+	for m.mention.items[m.mention.sel] != "pkg/cmd/attestation/verify/" {
+		m.update(tea.KeyMsg{Type: tea.KeyDown})
+	}
+	m.update(tea.KeyMsg{Type: tea.KeyEnter})
+	if !strings.HasSuffix(m.chatInput.Value(), "@pkg/cmd/attestation/verify/") || len(m.mention.items) == 0 {
+		t.Fatalf("folder should stay open for more: %q %v", m.chatInput.Value(), m.mention.items)
+	}
+	// esc closes the list but keeps typing; enter then sends.
+	m.update(tea.KeyMsg{Type: tea.KeyEsc})
+	if !m.typing || len(m.mention.items) != 0 {
+		t.Fatal("esc should only close the suggestions")
+	}
+	m.sess.Chat.Turns = nil
+	m.update(tea.KeyMsg{Type: tea.KeyEnter})
+	if len(m.sess.Chat.Turns) != 1 || !strings.Contains(m.sess.Chat.Turns[0].Question, "@pkg/cmdutil/auth_check.go") {
+		t.Fatal("enter should send the message with the refs")
+	}
+	// An email address isn't a mention.
+	typeText("ask a@b")
+	if len(m.mention.items) != 0 {
+		t.Fatal("@ inside a word shouldn't open suggestions")
+	}
+}
+
+func TestMentionFolderFirstAndRefsHighlighted(t *testing.T) {
+	prev := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(prev)
+	m := testModel(t, 200, 50)
+	m.repoFiles = []string{"pkg/cmd/attestation/verify/policy.go", "docs/verify.md"}
+	got := m.mentionMatches("verify")
+	want := []string{
+		"pkg/cmd/attestation/verify/",
+		"pkg/cmd/attestation/verify/verify.go",
+		"pkg/cmd/attestation/verify/verify_test.go",
+	}
+	for i, w := range want {
+		if i >= len(got) || got[i] != w {
+			t.Fatalf("folder should come first, then its files:\n got %v\nwant %v…", got, want)
+		}
+	}
+	// Repo files in the folder come after the PR's, still before others.
+	if got[3] != "pkg/cmd/attestation/verify/policy.go" {
+		t.Fatalf("folder's other files should follow: %v", got)
+	}
+
+	// Refs stand out in the input and in sent messages.
+	m.startTyping()
+	m.chatInput.SetValue("look at @pkg/cmdutil/auth_check.go please")
+	m.chatInput.CursorEnd()
+	in := m.renderChatInput(80)
+	if !strings.Contains(in, sRef.Render("@pkg/cmdutil/auth_check.go")) {
+		t.Fatalf("input should highlight the ref: %q", in)
+	}
+	if ansi.Strip(in) != "look at @pkg/cmdutil/auth_check.go please " {
+		t.Fatalf("input text: %q", ansi.Strip(in))
+	}
+	for _, c := range []struct {
+		text string
+		want string // the part that should be coloured, "" for none
+	}{
+		{"mail a@b", ""},
+		{"ping @andy about it", ""}, // @ + a word that isn't a file
+		{"see @pkg/cmdutil/auth_check.go", "@pkg/cmdutil/auth_check.go"},
+		{"see @pkg/cmdutil/auth_check.go:12-20", "@pkg/cmdutil/auth_check.go:12-20"},
+		{"in @pkg/cmdutil/, mostly", "@pkg/cmdutil/"},                                           // trailing comma isn't part of it
+		{"and @pkg/cmd/attestation/verify/policy.go.", "@pkg/cmd/attestation/verify/policy.go"}, // repo file
+		{"half typed @pkg/cmdut", ""},
+	} {
+		out := m.styleRefs(c.text, sFg)
+		if c.want != "" && !strings.Contains(out, sRef.Render(c.want)) {
+			t.Errorf("%q: %q should be coloured: %q", c.text, c.want, out)
+		}
+		if c.want == "" && out != sFg.Render(c.text) {
+			t.Errorf("%q: nothing should be coloured: %q", c.text, out)
+		}
+	}
+}
+
+func TestChatHistoryArrows(t *testing.T) {
+	m := testModel(t, 200, 50)
+	m.sess.Chat.Turns = nil
+	for _, q := range []string{"first question", "second question"} {
+		m.enqueue(session.KChat, nil, q, "")
+	}
+	m.startTyping()
+	m.chatInput.SetValue("half typed")
+	up := tea.KeyMsg{Type: tea.KeyUp}
+	down := tea.KeyMsg{Type: tea.KeyDown}
+	m.update(up)
+	if v := m.chatInput.Value(); v != "second question" {
+		t.Fatalf("↑ should bring back the last message: %q", v)
+	}
+	m.update(up)
+	m.update(up) // stops at the oldest
+	if v := m.chatInput.Value(); v != "first question" {
+		t.Fatalf("↑ again: %q", v)
+	}
+	m.update(down)
+	if v := m.chatInput.Value(); v != "second question" {
+		t.Fatalf("↓: %q", v)
+	}
+	m.update(down)
+	if v := m.chatInput.Value(); v != "half typed" {
+		t.Fatalf("↓ past the newest should restore the draft: %q", v)
+	}
+	// With @ suggestions open, the arrows move through them instead.
+	m.chatInput.SetValue("")
+	for _, r := range "@auth" {
+		m.update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	m.update(down)
+	if m.mention.sel != 1 || m.chatInput.Value() != "@auth" {
+		t.Fatal("↓ should move in the suggestion list")
+	}
+}
+
+func TestApproveMovesToNextComment(t *testing.T) {
+	m := testModel(t, 200, 50)
+	m.sess.Comments = []*session.Comment{
+		{ID: "c1", Path: "a.go", Line: 1, Side: "RIGHT", Body: "one", Original: "one", Status: session.CSuggested},
+		{ID: "c2", Path: "a.go", Line: 2, Side: "RIGHT", Body: "two", Original: "two", Status: session.CSuggested},
+		{ID: "c3", Path: "a.go", Line: 3, Side: "RIGHT", Body: "three", Original: "three", Status: session.CSuggested},
+	}
+	m.showAgent = true
+	key(m, "S")
+	m.selectCommentKeep("c1")
+	key(m, "y")
+	if c := m.selectedComment(); c.ID != "c2" {
+		t.Fatalf("after approving c1 the next comment should be selected, got %s", c.ID)
+	}
+	key(m, "d")
+	if c := m.selectedComment(); c.ID != "c3" {
+		t.Fatalf("after dismissing c2 the next comment should be selected, got %s", c.ID)
+	}
+	// The last one in the list: go back to the one before it.
+	m.selectCommentKeep("c2") // dismissed, last
+	key(m, "u")
+	if c := m.selectedComment(); c.ID == "c2" {
+		t.Fatal("restoring should move on as well")
+	}
+	// Approving the last suggested comment goes back to one still
+	// waiting, never into the APPROVED group it just joined.
+	m.sess.Comments = append(m.sess.Comments,
+		&session.Comment{ID: "c4", Path: "a.go", Line: 4, Side: "RIGHT", Body: "four", Original: "four", Status: session.CSuggested},
+		&session.Comment{ID: "c5", Path: "a.go", Line: 5, Side: "RIGHT", Body: "five", Original: "five", Status: session.CSuggested})
+	m.selectCommentKeep("c5")
+	key(m, "y")
+	if c := m.selectedComment(); c.Status != session.CSuggested {
+		t.Fatalf("after approving the last waiting comment, stay among the waiting ones: got %s (%s)", c.ID, c.Status)
+	}
+	// Accepting a rewrite stays on the comment, ready for y to approve.
+	c3 := m.sess.Comment("c3")
+	c3.Status, c3.Proposed = session.CSuggested, "three, softer"
+	m.selectCommentKeep("c3")
+	key(m, "y")
+	if c := m.selectedComment(); c.ID != "c3" || c.Status != session.CEdited {
+		t.Fatalf("accepting a rewrite should stay on it: %s %s", c.ID, c.Status)
 	}
 }

@@ -4,14 +4,14 @@ import (
 	"fmt"
 	"strings"
 
+	bkey "github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"peak/internal/agent"
-	"peak/internal/filter"
-	"peak/internal/session"
+	"github.com/strikeraryu/peak/internal/filter"
+	"github.com/strikeraryu/peak/internal/session"
 )
 
 // overlay is a modal box drawn over the review screen.
@@ -356,7 +356,7 @@ func (o *askOverlay) update(m *reviewModel, msg tea.KeyMsg) (bool, tea.Cmd) {
 		if o.input.Value() == "" {
 			i := int(msg.String()[0] - '1')
 			m.visual = -1
-			m.ask(&ref, agent.QuickActions[i].Question)
+			m.ask(&ref, m.input().Quick(i, &ref))
 			return true, m.pump()
 		}
 	}
@@ -401,10 +401,15 @@ func (o *askOverlay) view(m *reviewModel, w, h int) []string {
 // --- edit box ---
 
 type editOverlay struct {
-	title  string
-	ta     textarea.Model
-	onSave func(m *reviewModel, text string)
+	title   string
+	ta      textarea.Model
+	onSave  func(m *reviewModel, text string)
+	confirm bool // enter was pressed: waiting for y / n
 }
+
+// newlineKeys add a line in the comment box. shift+enter comes in through
+// extendedKey as alt+enter; ⌥ enter (option as alt) arrives the same way.
+var newlineKeys = []string{"shift+enter", "alt+enter"}
 
 func newEditOverlay(title, text string, onSave func(m *reviewModel, text string)) *editOverlay {
 	ta := textarea.New()
@@ -413,14 +418,29 @@ func newEditOverlay(title, text string, onSave func(m *reviewModel, text string)
 	ta.CharLimit = 0
 	ta.Prompt = "  "
 	ta.FocusedStyle.CursorLine = lipgloss.NewStyle()
+	ta.KeyMap.InsertNewline = bkey.NewBinding(bkey.WithKeys(newlineKeys...))
 	ta.Focus()
 	return &editOverlay{title: title, ta: ta, onSave: onSave}
 }
 
 func (o *editOverlay) update(m *reviewModel, msg tea.KeyMsg) (bool, tea.Cmd) {
-	switch msg.String() {
+	k := msg.String()
+	if o.confirm {
+		switch k {
+		case "y", "Y", "enter":
+			o.onSave(m, o.ta.Value())
+			return true, nil
+		case "n", "N", "esc":
+			o.confirm = false
+		}
+		return false, nil
+	}
+	switch k {
 	case "esc":
 		return true, nil
+	case "enter":
+		o.confirm = true
+		return false, nil
 	case "ctrl+s":
 		o.onSave(m, o.ta.Value())
 		return true, nil
@@ -435,7 +455,11 @@ func (o *editOverlay) view(m *reviewModel, w, h int) []string {
 	o.ta.SetWidth(bw - 6)
 	o.ta.SetHeight(min(max(h/2, 8), 24))
 	body := strings.Split(o.ta.View(), "\n")
-	return modal(o.title, body, bw, "ctrl+s save · esc cancel · markdown supported")
+	if o.confirm {
+		body = append(body, "", "  "+sYellow.Render("Save this comment?")+"  "+sKey.Render("y")+sDim.Render(" save  ")+sKey.Render("n")+sDim.Render(" keep editing"))
+		return modal(o.title, body, bw, "y save · n keep editing")
+	}
+	return modal(o.title, body, bw, "enter save · shift+enter new line · esc cancel · markdown")
 }
 
 // --- one-line input with presets ---
@@ -492,41 +516,6 @@ func (o *inputOverlay) view(m *reviewModel, w, h int) []string {
 		}
 	}
 	return modal(o.title, body, bw, "enter send · esc cancel")
-}
-
-// --- scrollable text ---
-
-type textOverlay struct {
-	title  string
-	text   string
-	scroll int
-}
-
-func (o *textOverlay) update(m *reviewModel, msg tea.KeyMsg) (bool, tea.Cmd) {
-	switch msg.String() {
-	case "j", "down":
-		o.scroll++
-	case "k", "up":
-		o.scroll = max(o.scroll-1, 0)
-	case "ctrl+d", " ", "pgdown":
-		o.scroll += 10
-	case "ctrl+u", "pgup":
-		o.scroll = max(o.scroll-10, 0)
-	case "Y", "y":
-		m.copy(o.text, "text")
-	case "esc", "q", "enter":
-		return true, nil
-	}
-	return false, nil
-}
-
-func (o *textOverlay) view(m *reviewModel, w, h int) []string {
-	bw := min(w-4, 110)
-	lines := m.md.render(o.text, bw-4)
-	maxH := h - 8
-	o.scroll = clamp(o.scroll, 0, max(len(lines)-maxH, 0))
-	end := min(o.scroll+maxH, len(lines))
-	return modal(o.title, lines[o.scroll:end], bw, "j/k scroll · y copy · esc close")
 }
 
 // --- confirm ---

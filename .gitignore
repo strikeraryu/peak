@@ -1,2 +1,21 @@
+# Build output
 bin/
-.peak/
+/peak
+dist/
+
+# Go test and profiling output
+*.test
+*.out
+*.prof
+coverage.*
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
+
+# Local env files
+.env
+.env.*

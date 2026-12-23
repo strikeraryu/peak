@@ -5,7 +5,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"peak/internal/config"
+	"github.com/strikeraryu/peak/internal/config"
 )
 
 // App switches between the session picker and the review screen.
@@ -33,6 +33,9 @@ func (a *App) Init() tea.Cmd {
 
 // Update implements tea.Model.
 func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if k, ok := extendedKey(msg); ok {
+		msg = k // shift+enter and friends, reported as modified keys
+	}
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		a.width, a.height = msg.Width, msg.Height

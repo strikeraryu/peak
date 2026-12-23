@@ -9,7 +9,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
 
-	"peak/internal/session"
+	"github.com/strikeraryu/peak/internal/session"
 )
 
 func padLines(lines []string, h int) []string {
@@ -39,12 +39,12 @@ func (m *reviewModel) selectedTurn() *session.Turn {
 	return ts[m.chatSel]
 }
 
-func (m *reviewModel) agentTitle() string {
-	label := "Chat"
+func (m *reviewModel) agentTitle(focused bool) string {
+	label := "Agent"
 	// The chat shows its own spinner; the tab shows one only when that
 	// isn't on screen (another tab, or scrolled away).
 	if t := m.runningTurn(); t != nil && !(m.tab == tabChat && m.chatRunVisible) {
-		label = "Chat " + m.spinner()
+		label = "Agent " + m.spinner()
 	}
 	nc := 0
 	for _, c := range m.sess.Comments {
@@ -52,13 +52,13 @@ func (m *reviewModel) agentTitle() string {
 			nc++
 		}
 	}
-	tab := func(t rightTab, s string) string {
+	tab := func(t rightTab, s string, a Action) string {
 		if m.tab == t {
-			return "[" + s + "]"
+			return keyTitle("[", "", focused) + keyTitle(s, m.keys.key(a), focused) + keyTitle("]", "", focused)
 		}
-		return s
+		return keyTitle(s, m.keys.key(a), focused)
 	}
-	return tab(tabChat, label) + " " + tab(tabComments, fmt.Sprintf("Comments %d", nc))
+	return tab(tabChat, label, aToggleAgent) + keyTitle(" ", "", focused) + tab(tabComments, fmt.Sprintf("Staged Comments %d", nc), aComments)
 }
 
 func (m *reviewModel) renderAgentPanel(w, h int) []string {
@@ -103,7 +103,7 @@ func (m *reviewModel) chatLines(w int) ([]string, []int) {
 		}
 		add(who + ref)
 		for _, l := range wrapText(t.Question, w-4) {
-			add("  " + sFg.Render(l))
+			add("  " + m.styleRefs(l, sFg))
 		}
 		add("")
 
@@ -162,14 +162,18 @@ func (m *reviewModel) renderChat(w, h int) []string {
 	if q := m.queuedCount(); q > 0 {
 		status += sDim.Render(fmt.Sprintf(" · %d waiting", q))
 	}
+	if n := len(m.sess.Chat.StalePaths); n > 0 {
+		status += sYellow.Render(fmt.Sprintf(" · PR updated: %s go with your next message", plural(n, "change", "changes")))
+	}
 	top = append(top, fit(status, w), sFaint.Render(strings.Repeat("─", w)))
 
 	// Input area.
 	var bottom []string
 	bottom = append(bottom, sFaint.Render(strings.Repeat("─", w)))
 	if m.typing {
+		bottom = append(bottom, m.mentionLines(w)...)
 		m.chatInput.Width = w - 3
-		bottom = append(bottom, sAccent.Render("› ")+m.chatInput.View())
+		bottom = append(bottom, sAccent.Render("› ")+m.renderChatInput(w-3))
 	} else {
 		bottom = append(bottom, sDim.Render("› ")+sKey.Render(m.keys.key(aChatInput))+sDim.Render(" type a message · ")+
 			sKey.Render(m.keys.key(aAsk))+sDim.Render(" ask about what you're on"))
@@ -284,13 +288,20 @@ func (m *reviewModel) startTyping() tea.Cmd {
 	m.showAgent, m.tab, m.focus = true, tabChat, paneAgent
 	m.typing = true
 	m.chatFollow = true
-	return m.chatInput.Focus()
+	return tea.Batch(m.chatInput.Focus(), m.loadRepoFiles())
 }
 
 // typingKey handles keys while the chat input has focus.
 func (m *reviewModel) typingKey(msg tea.KeyMsg) tea.Cmd {
+	if m.mentionKey(msg.String()) {
+		return nil
+	}
 	switch msg.String() {
+	case "up", "down":
+		m.recallSent(msg.String() == "up")
+		return nil
 	case "esc":
+		m.hist = chatHistory{}
 		m.typing = false
 		m.chatInput.Blur()
 		return nil
@@ -300,11 +311,14 @@ func (m *reviewModel) typingKey(msg tea.KeyMsg) tea.Cmd {
 			return nil
 		}
 		m.chatInput.SetValue("")
+		m.mention = mentionState{closed: -1}
+		m.hist = chatHistory{}
 		m.enqueue(session.KChat, nil, q, "")
 		return m.pump()
 	}
 	var cmd tea.Cmd
 	m.chatInput, cmd = m.chatInput.Update(msg)
+	m.updateMention()
 	return cmd
 }
 
@@ -314,4 +328,56 @@ func (m *reviewModel) agentKey(k string) (tea.Cmd, bool) {
 		return m.commentsKey(k)
 	}
 	return m.chatKey(k)
+}
+
+// chatHistory walks back through the messages you sent, like a shell.
+type chatHistory struct {
+	on    bool
+	idx   int    // index into sentMessages, newest last
+	draft string // what you were typing before going back
+}
+
+// sentMessages are the messages you typed in this review, oldest first,
+// without repeats in a row.
+func (m *reviewModel) sentMessages() []string {
+	var out []string
+	for _, t := range m.sess.Chat.Turns {
+		if t.Kind != session.KChat || strings.TrimSpace(t.Question) == "" {
+			continue
+		}
+		if len(out) > 0 && out[len(out)-1] == t.Question {
+			continue
+		}
+		out = append(out, t.Question)
+	}
+	return out
+}
+
+// recallSent puts an earlier (up) or later (down) sent message in the input.
+// Going past the newest brings back what you were typing.
+func (m *reviewModel) recallSent(up bool) {
+	sent := m.sentMessages()
+	if len(sent) == 0 {
+		return
+	}
+	h := &m.hist
+	switch {
+	case up && !h.on:
+		h.on, h.idx, h.draft = true, len(sent)-1, m.chatInput.Value()
+	case up:
+		h.idx = max(h.idx-1, 0)
+	case !h.on:
+		return
+	case h.idx < len(sent)-1:
+		h.idx++
+	default:
+		m.chatInput.SetValue(h.draft)
+		m.chatInput.CursorEnd()
+		m.hist = chatHistory{}
+		m.mention.items = nil
+		return
+	}
+	m.chatInput.SetValue(sent[h.idx])
+	m.chatInput.CursorEnd()
+	m.mention.items = nil
 }

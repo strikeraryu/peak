@@ -7,11 +7,37 @@ your comments, all in one place.
 
 ## Install
 
+macOS or Linux:
+
 ```sh
-go build -o bin/peak ./cmd/peak     # or: go install ./cmd/peak
+curl -fsSL https://raw.githubusercontent.com/strikeraryu/peak/main/install.sh | sh
 ```
 
-Needs `gh` (logged in), `git`, and `claude` and/or `codex` on your PATH.
+This downloads the latest release for your machine, checks its checksum and
+puts `peak` in `~/.local/bin`. Choose another folder with
+`PEAK_INSTALL_DIR=/usr/local/bin`, or a version with `PEAK_VERSION=v0.1.0`.
+
+With Go installed you can also run:
+
+```sh
+go install github.com/strikeraryu/peak/cmd/peak@latest
+```
+
+peak needs `git`, [`gh`](https://cli.github.com) (logged in with
+`gh auth login`), and [`claude`](https://claude.com/claude-code) and/or
+`codex` on your PATH.
+
+### Update
+
+```sh
+peak update           # asks before replacing the binary
+peak update --check   # only says whether a newer version is out
+peak --version
+```
+
+`peak update` checks the download against the release's checksums and keeps
+your current binary if anything fails. If you installed with `go install`,
+it tells you to update the same way.
 
 ## Start a review
 
@@ -27,12 +53,12 @@ peak 501 -a codex                            # PR number in this repo, use Codex
 - The explorer and diffs open right away. The agent conversation starts in
   the background with an **opening review**: an overview of the PR, plus your
   **review.md** findings. The summary page (`1`) shows it.
-- Sessions live in `<repo>/.peak/sessions/`. That folder is added to
-  `.git/info/exclude`, so it never shows up in `git status`.
 - peak never checks out branches or changes your working tree. PR commits are
-  fetched into `refs/peak/*` so files can be read with `git show`.
+  fetched into `refs/peak/*`, and peak keeps its own checkouts of the PR (see
+  [Where things live](#where-things-live)).
 - Close it any time: every change is saved immediately, and reopening restores
-  everything, including the scope you were in.
+  everything: the scope you were in, which panels are open, the tab, where the
+  focus was, the page (summary or diff) and the folders folded in Explore.
 
 ## Screen
 
@@ -42,7 +68,7 @@ peak 501 -a codex                            # PR number in this repo, use Codex
  Filtered     31 files    +842  −198   17 hidden (Tests, Lockfiles) · F filters
  To review    22 files    +611  −140
  Reviewed      9 files    +231   −58   ██████░░░░ 29% reviewed
-╭ Files ───────────╮╭ Diff · side by side ──────────────╮╭ [Chat] Comments 3      ╮
+╭ Explore ─────────╮╭ Diff · side by side ──────────────╮╭ [Agent] Staged Comments 3 ╮
 │ TO REVIEW (22)   ││ ━━ TO REVIEW (22) ━━━━━━━━━━━━━━━ ││ you @login.go:12-20    │
 │ ▾ src/auth/ 0/5  ││ ▾ M src/auth/login.go  +42 −8     ││ claude ⠹ reading…      │
 │   ○ M login.go   ││  12 func Login() │ 12 func Login()││ ───────────────────────│
@@ -51,11 +77,16 @@ peak 501 -a codex                            # PR number in this repo, use Codex
 ```
 
 - **The four lines at the top:** *All* is every file in scope. *Filtered* is
-  what's left after the noise filters. *To review* and *Reviewed* split the
-  filtered files, so they always add up to *Filtered*.
+  what's left after the noise filters. *To review*, *Watch* and *Reviewed*
+  split the filtered files, so they always add up to *Filtered*.
 - **Reviewed is a section, not a filter.** Press `r` and the file moves into
   the Reviewed section below. Its diff is still there, folded by default.
   Press `r` again to move it back. `t` hides or shows the whole section.
+- **Watch is for files you've checked but expect to change**, say after the
+  author deals with your comments. Press `w` to move a file there (again to
+  move it back). When a push changes a Watch or Reviewed file, it goes back
+  to To review tagged `↻ updated`, so you know to look again. Marking it
+  with `r` or `w` clears the tag.
 - **Filters are for noise:** tests, lockfiles, generated code, snapshots,
   docs, styles and vendored code, plus your own globs. Open them with `F`.
 
@@ -69,10 +100,11 @@ you're in. The main ones:
 | Key | Action |
 | --- | --- |
 | `tab` / `shift+tab` | next / previous panel (wraps around) |
-| `h` / `l` | panel left / right (stops at the edges) · in the explorer: collapse / open |
-| `esc` | back: cancel a selection → un-maximize → leave the chat/comments panel → widen the focus |
+| `h` / `l` | panel left / right (stops at the edges) |
+| `z` · `Z` | in Explore: fold / unfold the folder · fold / unfold all folders |
+| `esc` | back: cancel a selection → un-maximize → leave Staged Comments → widen the focus |
 | `1` · `2` | summary page · file stream |
-| `c` · `A` · `E` · `z` | comments · chat (press again in it to hide) · explorer · maximize |
+| `S` · `A` · `E` · `z` | Staged Comments (again: back to the diff) · Agent chat (again: hide) · Explore (again: hide) · maximize the diff or Agent panel (in Explore `z` folds) |
 | `o` | open the PR in the browser |
 | mouse | wheel scrolls the panel under it · click focuses · click a tab title to switch tabs |
 
@@ -81,16 +113,20 @@ you're in. The main ones:
 | Key | Action |
 | --- | --- |
 | `j` / `k`, `]` / `[`, `n` / `N` | line, file, hunk |
-| `r` · `x` · `u` | reviewed · needs attention · clear (works on a file or a folder in the explorer) |
+| `r` · `w` · `u` | reviewed · watch (both toggle; on a folder in Explore, all its files) · undo the last `r` or `w` (press again for the one before) |
 | `f` | focus a folder/file (`esc` widens back) |
-| `d` · `space` · `e` | unified / side by side · fold a file · expand context around a hunk |
-| `F` · `H` | choose noise filters · filters on / off |
+| `d` · `space` · `e` | unified / side by side · fold a file · expand context around a hunk (on a comment: edit it) |
+| `X` · `F` | filters on / off · choose which filters apply |
 | `y` · `Y` | copy path · copy `path:line` |
 | `v` then `m` or `a` | select lines, then comment on them or ask about them |
 | `m` · `a` | write a comment here · ask with an @ref (`1` explain, `2` summarize, `3` find problems, or type) |
 | `R` | refresh when new commits were pushed |
 
-**In the chat** (`A`)
+**In the Agent chat** (`A`)
+
+While typing (`i`), `@` suggests files: the PR's files and folders first, then the rest of the repo. `↑`/`↓` choose, `tab` or `enter` inserts the path, `esc` closes the list. Picking a folder keeps suggesting what's inside it.
+`↑` / `↓` bring back messages you sent earlier in this review (going past the newest restores what you were typing).
+
 
 | Key | Action |
 | --- | --- |
@@ -98,17 +134,23 @@ you're in. The main ones:
 | `i` or `enter` | type a message (`enter` on a message with an @ref shows it in the diff) |
 | `C` · `Y` | turn the selected answer into comments · copy it |
 | mouse drag | select text; releasing copies it |
-| `r` · `X` | retry a failed / stopped message · cancel the last request (works anywhere) |
+| `r` · `esc` `esc` | retry a failed / stopped message · stop the agent while it answers (first esc asks, second stops) |
+| `ctrl+x` | cancel the last request from anywhere (a waiting one is removed) |
 
-**In the comments** (`c`)
+**In Staged Comments** (`S`)
 
 | Key | Action |
 | --- | --- |
 | `j` / `k` · `enter` | previous / next comment · show it in the diff (you stay in the list) |
 | `y` · `n` | approve (or accept a rewrite) · reject a rewrite |
 | `e` · `R` · `d` · `u` | edit · ask the agent to rewrite · dismiss · restore |
+
+In the comment box (`m` or `e`): `enter` asks "Save this comment?" (`y` save, `n` keep editing), `shift+enter` adds a new line, `esc` cancels.
+
+peak asks the terminal to report `shift+enter` as its own key, the way Claude Code does (xterm modifyOtherKeys; works in Ghostty, and through tmux with `extended-keys on`).
+
 | `L` | move the comment to the diff cursor |
-| `S` | submit approved comments as one GitHub review |
+| `P` | post approved comments as one GitHub review |
 
 ## The chat
 
@@ -126,33 +168,76 @@ the review.
 3. **Just chat (`i`):** type anything, with no reference.
 4. **`C`** asks the agent, in the same conversation, to turn its answer into
    review comments. It uses the message selected in the chat panel, or the
-   latest one. The comments land in the comments panel as suggestions.
+   latest one. The comments land in Staged Comments as suggestions.
 5. **`Y`** copies the agent's message.
 
 Messages go out one at a time. If you send while the agent is answering, yours
-waits and goes next. `X` cancels your last request from anywhere: a waiting one is removed (it was never sent), the one being answered is stopped. If you quit while the agent is answering, that message is sent again the next time you open the session. Rewriting a comment (`R` in the
-comments panel) also happens in this conversation.
+waits and goes next. In the Agent chat, `esc` while the agent is answering asks, and a second `esc` stops it. `ctrl+x` cancels your last request from anywhere: a waiting one is removed (it was never sent), the one being answered is stopped. If you quit while the agent is answering, that message is sent again the next time you open the session. Rewriting a comment (`R` in the
+Staged Comments) also happens in this conversation.
 
-The agent runs in the repo with your normal agent setup and permissions. In
+The agent runs in peak's checkout of the PR branch, so every tool it has
+(Read, Grep, search) sees exactly the PR's code, and it can read the base
+branch's checkout next to it to compare. It uses your normal agent setup and
+permissions. In
 `-p` mode Claude can't ask you for permission, so peak pre-approves what a
 reviewer needs: reading and searching files, read-only `git` / `gh` commands
 and common shell read commands (`ls`, `cat`, `rg`, …). It also gives Claude
-access to the repo's other git worktrees (`--add-dir`). Anything else follows
+access to the base checkout (`--add-dir`). Anything else follows
 your own Claude settings. To allow more (running tests, say), list rules in
 `allow_tools`; for full freedom add e.g.
 `claude_args = ["--permission-mode", "auto"]` to the config. If the agent's session can't be resumed (it expired, for example),
 peak starts a new one and carries over the opening review and recent messages.
 
+## When the PR changes
+
+peak checks for new commits every 3 minutes and when you open a session. A
+banner appears; nothing moves until you press `R`. Then:
+
+- files you marked reviewed that changed go back to To review; new files
+  appear in To review; removed files disappear;
+- unposted comments follow their code to its new line; if that code is gone
+  they're flagged so you can move them (`L`);
+- the new commits are downloaded and peak's checkouts move to them;
+- the agent gets the new diffs of the changed files with your next message
+  (the chat shows "PR updated: … go with your next message").
+
 ## Safety
 
-Nothing is posted to GitHub until you approve comments (`y`), press `S`, and
+Nothing is posted to GitHub until you approve comments (`y`), press `P`, and
 confirm with `y`. A posted comment is never posted again. If GitHub rejects
 the batch, peak posts the comments one by one, so good ones still go through
 and bad locations are flagged; press `L` to move a flagged comment.
 
+## Where things live
+
+Everything is in `~/.peak` (or `$PEAK_HOME`):
+
+```
+~/.peak/
+  config.toml                     # default config location
+  sessions/<owner>-<repo>-pr-<N>/
+    session.json  pr.diff         # chat, comments, reviewed files, …
+    head/                         # checkout of the PR branch (agent runs here)
+    base/                         # checkout of the branch it targets
+```
+
+- `head/` and `base/` are git worktrees of your repo: they share its history,
+  so they take seconds to create and little space. They're **detached** (on a
+  commit, not a branch), so you can still check out `main` or the PR branch
+  anywhere else.
+- They follow GitHub: when peak opens the session, refreshes it (`R`), or
+  sends a message to the agent, it fetches the PR's commits and moves both
+  checkouts to them. They're peak's own copies: anything changed in them is
+  thrown away when they move.
+- `y` / `Y` copy the file's path inside `head/`, so your editor opens the PR's
+  version.
+- Deleting a session (`d` in the session list) deletes its checkouts too. If a
+  checkout goes missing, peak makes it again.
+
 ## Config
 
-`~/.config/peak/config.toml` (or `$PEAK_CONFIG`). Everything is optional:
+The first of these that exists: `$PEAK_CONFIG`, `~/.config/peak/config.toml`
+(handy for a dotfiles repo), then `~/.peak/config.toml`. Everything is optional:
 
 ```toml
 default_agent = "claude"        # or "codex"
@@ -185,6 +270,7 @@ next_file = ["]", "ctrl+n"]
 ## Development
 
 ```sh
+go build -o bin/peak ./cmd/peak
 go test ./...
 go test -tags live -run TestLive ./internal/agent/   # checks resume with the real agent CLIs
 ```
@@ -197,3 +283,17 @@ go test -tags live -run TestLive ./internal/agent/   # checks resume with the re
 | `internal/agent` | runs Claude/Codex and builds the prompts |
 | `internal/filter` | noise filter presets and globs |
 | `internal/ui` | Bubble Tea screens |
+| `internal/update` | `peak update`: finds, checks and installs the latest release |
+| `internal/version` | the version stamped in at build time |
+
+### Releasing
+
+Push a tag and GitHub Actions builds the release (see `.goreleaser.yaml`):
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+It builds peak for macOS and Linux (Intel and ARM), with `checksums.txt`.
+`install.sh` and `peak update` read those files, so keep the archive names
+in step if you change them.

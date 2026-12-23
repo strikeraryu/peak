@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -150,30 +149,6 @@ func RepoRoot(dir string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-// Worktrees lists the repo's other git worktrees (not dir itself), so the
-// agent can be allowed to read them too.
-func Worktrees(dir string) []string {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	out, err := run(ctx, dir, nil, "git", "worktree", "list", "--porcelain")
-	if err != nil {
-		return nil
-	}
-	self, _ := filepath.EvalSymlinks(dir)
-	var dirs []string
-	for _, l := range strings.Split(string(out), "\n") {
-		p, ok := strings.CutPrefix(l, "worktree ")
-		if !ok {
-			continue
-		}
-		if r, _ := filepath.EvalSymlinks(p); r == self || p == dir {
-			continue
-		}
-		dirs = append(dirs, p)
-	}
-	return dirs
-}
-
 // RemoteRepo guesses "owner/name" for the repo at dir from its remotes.
 func RemoteRepo(dir string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -268,39 +243,6 @@ func ShowFile(ctx context.Context, dir, sha, path string) (string, error) {
 		return "", err
 	}
 	return string(out), nil
-}
-
-// GitExclude adds a pattern to the repo's local exclude file
-// (.git/info/exclude) so session data never shows up in git status.
-func GitExclude(dir, pattern string) error {
-	out, err := run(context.Background(), dir, nil, "git", "rev-parse", "--git-path", "info/exclude")
-	if err != nil {
-		return err
-	}
-	p := strings.TrimSpace(string(out))
-	if !filepath.IsAbs(p) {
-		p = filepath.Join(dir, p)
-	}
-	data, _ := os.ReadFile(p)
-	for _, line := range strings.Split(string(data), "\n") {
-		if strings.TrimSpace(line) == pattern {
-			return nil
-		}
-	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	prefix := ""
-	if len(data) > 0 && !bytes.HasSuffix(data, []byte("\n")) {
-		prefix = "\n"
-	}
-	_, err = fmt.Fprintf(f, "%s# peak review sessions\n%s\n", prefix, pattern)
-	return err
 }
 
 // ReviewComment is one inline comment in a review submission.

@@ -15,8 +15,8 @@ const (
 	aWiden        Action = "widen"
 	aLayout       Action = "diff_layout"
 	aReviewed     Action = "reviewed"
-	aAttention    Action = "needs_attention"
-	aClearState   Action = "clear_state"
+	aUndoReview   Action = "undo_reviewed"
+	aWatch        Action = "watch"
 	aHideReviewed Action = "toggle_reviewed_section"
 	aAsk          Action = "ask"
 	aComments     Action = "comments"
@@ -55,6 +55,8 @@ const (
 	aRestore      Action = "restore"
 	aReject       Action = "reject"
 	aRelocate     Action = "relocate"
+	aFoldDir      Action = "fold_dir"
+	aFoldAll      Action = "fold_all"
 	aCancel       Action = "stop_agent"
 	aChatInput    Action = "chat_input"
 	aCopyMessage  Action = "copy_message"
@@ -83,15 +85,17 @@ var defaultBindings = []binding{
 	{aLayout, []string{"d"}, "unified / side-by-side", "View"},
 	{aHideReviewed, []string{"t"}, "show / hide Reviewed section", "View"},
 	{aFilters, []string{"F"}, "noise filters (choose)", "View"},
-	{aFiltersOff, []string{"H"}, "filters on / off", "View"},
-	{aToggleExpl, []string{"E"}, "toggle explorer", "Panels"},
-	{aToggleAgent, []string{"A"}, "toggle agent panel", "Panels"},
-	{aComments, []string{"c"}, "comments", "Panels"},
+	{aFiltersOff, []string{"X"}, "filters on / off", "View"},
+	{aToggleExpl, []string{"E"}, "go to Explore (again: hide it)", "Panels"},
+	{aToggleAgent, []string{"A"}, "go to the Agent chat (again: hide it)", "Panels"},
+	{aComments, []string{"S"}, "Staged Comments (open / back)", "Panels"},
 	{aMaximize, []string{"z"}, "maximize focused panel", "Panels"},
 	{aNextPane, []string{"tab"}, "next panel", "Panels"},
 	{aPrevPane, []string{"shift+tab"}, "previous panel", "Panels"},
-	{aLeft, []string{"h", "left"}, "panel left / collapse", "Move"},
-	{aRight, []string{"l", "right"}, "panel right / expand", "Move"},
+	{aLeft, []string{"h", "left"}, "panel left", "Move"},
+	{aRight, []string{"l", "right"}, "panel right", "Move"},
+	{aFoldDir, []string{"z"}, "fold / unfold folder (Explore)", "Move"},
+	{aFoldAll, []string{"Z"}, "fold / unfold all folders (Explore)", "Move"},
 	{aDown, []string{"j", "down"}, "down", "Move"},
 	{aUp, []string{"k", "up"}, "up", "Move"},
 	{aPageDown, []string{"ctrl+d", "pgdown"}, "half page down", "Move"},
@@ -106,8 +110,8 @@ var defaultBindings = []binding{
 	{aScrollUp, []string{"K", "ctrl+y"}, "scroll answer / detail up", "Move"},
 	{aSelect, []string{"enter"}, "open / jump", "Move"},
 	{aReviewed, []string{"r"}, "mark reviewed (toggle)", "Review"},
-	{aAttention, []string{"x"}, "needs attention (toggle)", "Review"},
-	{aClearState, []string{"u"}, "clear file state", "Review"},
+	{aWatch, []string{"w"}, "move to Watch: checked, expected to change (toggle)", "Review"},
+	{aUndoReview, []string{"u"}, "undo the last r / w (again: the one before)", "Review"},
 	{aFold, []string{" "}, "fold / unfold file", "Review"},
 	{aExpand, []string{"e"}, "expand context around hunk", "Review"},
 	{aCopyPath, []string{"y"}, "copy file path", "Review"},
@@ -120,7 +124,7 @@ var defaultBindings = []binding{
 	{aToComment, []string{"C"}, "turn the answer into comments", "Agent"},
 	{aCopyMessage, []string{"Y"}, "copy the agent's message (chat panel)", "Agent"},
 	{aRetry, []string{"r"}, "retry a failed / stopped message (chat)", "Agent"},
-	{aCancel, []string{"X"}, "cancel the last request (waiting: removed · running: stopped)", "Agent"},
+	{aCancel, []string{"ctrl+x"}, "cancel the last request (waiting: removed · running: stopped) · in the Agent chat, esc twice also stops it", "Agent"},
 	{aRepoAccess, []string{"ctrl+r"}, "toggle agent repo access", "Agent"},
 	{aEdit, []string{"e"}, "edit comment", "Comments"},
 	{aRewrite, []string{"R"}, "ask agent to rewrite", "Comments"},
@@ -129,7 +133,7 @@ var defaultBindings = []binding{
 	{aDismiss, []string{"d"}, "dismiss / delete", "Comments"},
 	{aRestore, []string{"u"}, "restore dismissed", "Comments"},
 	{aRelocate, []string{"L"}, "move comment to diff cursor", "Comments"},
-	{aSubmit, []string{"S"}, "submit approved as one review", "Comments"},
+	{aSubmit, []string{"P"}, "post approved comments as one review", "Comments"},
 	{aOpenPR, []string{"o"}, "open the PR in the browser", "General"},
 	{aSessions, []string{"ctrl+o"}, "back to session picker", "General"},
 	{aHelp, []string{"?"}, "help", "General"},
@@ -210,12 +214,3 @@ func (km *keymap) hints(pairs ...any) string {
 }
 
 // hint renders "key label" pairs for the hint bar.
-func (km *keymap) hint(pairs ...any) string {
-	var parts []string
-	for i := 0; i+1 < len(pairs); i += 2 {
-		a := pairs[i].(Action)
-		label := pairs[i+1].(string)
-		parts = append(parts, sKey.Render(km.key(a))+" "+sDim.Render(label))
-	}
-	return strings.Join(parts, "  ")
-}

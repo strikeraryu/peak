@@ -8,9 +8,8 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"peak/internal/agent"
-	"peak/internal/gh"
-	"peak/internal/session"
+	"github.com/strikeraryu/peak/internal/agent"
+	"github.com/strikeraryu/peak/internal/session"
 )
 
 // program is set by the app so background goroutines can stream messages.
@@ -91,7 +90,7 @@ func (m *reviewModel) retryTurn(t *session.Turn) tea.Cmd {
 			c.Rewriting = true
 		}
 	}
-	m.flash("sent again")
+	m.flashAgent("sent again")
 	return m.pump()
 }
 
@@ -132,6 +131,15 @@ func (m *reviewModel) pump() tea.Cmd {
 
 // promptFor builds the message sent to the agent for a turn.
 func (m *reviewModel) promptFor(t *session.Turn) string {
+	p := m.basePrompt(t)
+	// The opening review already reads the current diff.
+	if ch := m.sess.Chat; len(ch.StalePaths) > 0 && t.Kind != session.KReview {
+		p = m.input().PRUpdate(ch.KnownHead, ch.StalePaths) + p
+	}
+	return p
+}
+
+func (m *reviewModel) basePrompt(t *session.Turn) string {
 	in := m.input()
 	switch t.Kind {
 	case session.KReview:
@@ -159,12 +167,27 @@ func (m *reviewModel) start(t *session.Turn, prompt, resumeID string) tea.Cmd {
 	}
 	req := agent.Request{
 		Agent: m.sess.Agent, Dir: m.sess.RepoPath, Prompt: prompt, RepoAccess: m.sess.RepoAccess,
-		Model: model, Effort: effort, ExtraArgs: extra, ResumeID: resumeID, AddDirs: gh.Worktrees(m.sess.RepoPath),
+		Model: model, Effort: effort, ExtraArgs: extra, ResumeID: resumeID,
 		AllowTools: m.cfg.AllowTools,
 	}
+	co := m.checkouts()
 	id := t.ID
 	return func() tea.Msg {
-		res, err := agent.Run(ctx, req, func(ev agent.Event) { send(turnEventMsg{id: id, ev: ev}) })
+		emit := func(ev agent.Event) { send(turnEventMsg{id: id, ev: ev}) }
+		if req.RepoAccess {
+			// Run the agent in peak's checkout of the PR branch, with the
+			// base branch next to it, so its own tools see the PR's code.
+			emit(agent.Event{Activity: "updating peak's checkouts of the PR…"})
+			if err := co.sync(ctx); err != nil {
+				if ctx.Err() != nil {
+					return turnDoneMsg{id: id, err: context.Canceled, resumed: resumeID != ""}
+				}
+				emit(agent.Event{Activity: "couldn't prepare the PR's code, using your checkout: " + firstLine(err.Error())})
+			} else {
+				req.Dir, req.AddDirs = co.head, []string{co.base}
+			}
+		}
+		res, err := agent.Run(ctx, req, emit)
 		return turnDoneMsg{id: id, res: res, err: err, resumed: resumeID != ""}
 	}
 }
@@ -192,7 +215,7 @@ func (m *reviewModel) cancelTurn(t *session.Turn) {
 		if m.run != nil && m.run.cancel != nil {
 			m.run.cancel()
 		}
-		m.flash("stopping the agent… (" + m.keys.key(aRetry) + " in the chat sends it again)")
+		m.promptAgent("stopping… " + m.keys.key(aRetry) + " sends it again")
 	case session.TQueued:
 		ts := m.sess.Chat.Turns
 		for i, x := range ts {
@@ -209,7 +232,7 @@ func (m *reviewModel) cancelTurn(t *session.Turn) {
 			}
 		}
 		m.chatSel = clamp(m.chatSel, 0, max(len(m.sess.Chat.Turns)-1, 0))
-		m.flash("removed the waiting message: " + trunc(firstLine(t.Question), 50))
+		m.flashAgent("removed: " + trunc(firstLine(t.Question), 30))
 		m.save()
 	}
 }
@@ -223,7 +246,7 @@ func (m *reviewModel) cancelLast() {
 			return
 		}
 	}
-	m.flash("nothing to cancel: the agent is idle")
+	m.flashAgent("nothing to cancel · agent is idle")
 }
 
 func (m *reviewModel) onTurnDone(msg turnDoneMsg) tea.Cmd {
@@ -238,6 +261,10 @@ func (m *reviewModel) onTurnDone(msg turnDoneMsg) tea.Cmd {
 	finish := func(status, errText string) {
 		t.Status, t.Error = status, errText
 		t.FinishedAt = time.Now()
+		if status == session.TDone {
+			// The agent has now seen the latest version of the PR.
+			m.sess.Chat.StalePaths, m.sess.Chat.KnownHead = nil, ""
+		}
 		m.run = nil
 		m.save()
 	}
@@ -279,7 +306,7 @@ func (m *reviewModel) onTurnDone(msg turnDoneMsg) tea.Cmd {
 				return m.start(t, agent.FixJSON(err), m.sess.Chat.SessionID)
 			}
 			finish(session.TError, err.Error())
-			m.flashErr("couldn't read comments from the reply: " + err.Error())
+			m.flashAgentErr("couldn't read comments: " + firstLine(err.Error()))
 			return nil
 		}
 		t.Answer = m.addDrafts(res.Comments, t.TargetID)
@@ -293,7 +320,7 @@ func (m *reviewModel) onTurnDone(msg turnDoneMsg) tea.Cmd {
 			c.Rewriting = false
 			m.boxCache = map[string][]string{}
 			m.buildRows()
-			m.flash("rewrite ready · y accept, n reject (comments panel)")
+			m.flashAgent("rewrite ready · y accept · n reject")
 		}
 		finish(session.TDone, "")
 
@@ -301,7 +328,7 @@ func (m *reviewModel) onTurnDone(msg turnDoneMsg) tea.Cmd {
 		t.Answer = text
 		finish(session.TDone, "")
 		if t.Kind == session.KReview {
-			m.flash("opening review is ready · " + m.keys.key(aSummary) + " summary · " + m.keys.key(aToComment) + " in the chat turns findings into comments")
+			m.flashAgent("opening review is ready · " + m.keys.key(aSummary) + " summary · " + m.keys.key(aToComment) + " → comments")
 		}
 	}
 	return nil
@@ -325,14 +352,14 @@ func (m *reviewModel) addDrafts(drafts []agent.DraftComment, turnID string) stri
 		m.sess.Comments = append(m.sess.Comments, c)
 		fmt.Fprintf(&b, "- **%s:%d** (%s) %s\n", d.Path, d.Line, d.Severity, firstLine(d.Body))
 	}
-	out := fmt.Sprintf("Added %s to the comments panel.\n\n", plural(len(drafts), "suggested comment", "suggested comments")) + b.String()
+	out := fmt.Sprintf("Added %s to Staged Comments.\n\n", plural(len(drafts), "suggested comment", "suggested comments")) + b.String()
 	if len(problems) > 0 {
-		out += "\nLocations to fix (press " + m.keys.key(aRelocate) + " in the comments panel):\n- " + strings.Join(problems, "\n- ") + "\n"
+		out += "\nLocations to fix (press " + m.keys.key(aRelocate) + " in Staged Comments):\n- " + strings.Join(problems, "\n- ") + "\n"
 	}
 	m.boxCache = map[string][]string{}
 	m.buildRows()
 	m.buildExplorer()
-	m.flash(fmt.Sprintf("%s suggested · press %s", plural(len(drafts), "comment", "comments"), m.keys.key(aComments)))
+	m.flashAgent(fmt.Sprintf("%s suggested · press %s", plural(len(drafts), "comment", "comments"), m.keys.key(aComments)))
 	return out
 }
 
@@ -345,7 +372,7 @@ func (m *reviewModel) afterTurnFailed(t *session.Turn) {
 		}
 	}
 	if t.Status == session.TError {
-		m.flashErr("agent failed: " + firstLine(t.Error))
+		m.flashAgentErr("agent failed: " + firstLine(t.Error))
 	}
 	m.save()
 }
@@ -392,7 +419,7 @@ func (m *reviewModel) answerForAction() *session.Turn {
 func (m *reviewModel) answerToComments() {
 	src := m.answerForAction()
 	if src == nil {
-		m.flashErr("no answer yet to turn into comments")
+		m.flashAgentErr("no answer yet to turn into comments")
 		return
 	}
 	label := "the opening review"
@@ -401,7 +428,7 @@ func (m *reviewModel) answerToComments() {
 	}
 	m.enqueue(session.KComments, nil, "Turn your answer to "+label+" into review comments", src.ID)
 	m.showAgent, m.tab = true, tabChat
-	m.flash("asking the agent for comments…")
+	m.flashAgent("asking the agent for comments…")
 }
 
 func (m *reviewModel) copyLastMessage() {
@@ -413,7 +440,7 @@ func (m *reviewModel) copyLastMessage() {
 		}
 	}
 	if t == nil || strings.TrimSpace(t.Answer) == "" {
-		m.flashErr("nothing to copy yet")
+		m.flashAgentErr("nothing to copy yet")
 		return
 	}
 	m.copy(t.Answer, "agent message")

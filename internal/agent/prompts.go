@@ -4,11 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strings"
 
-	"peak/internal/diff"
-	"peak/internal/session"
+	"github.com/strikeraryu/peak/internal/diff"
+	"github.com/strikeraryu/peak/internal/session"
 )
 
 // Input is everything a prompt can draw from.
@@ -71,6 +72,33 @@ func Diffs(files []*diff.File, budget, perFile int) string {
 	return b.String()
 }
 
+// PRUpdate tells the agent the PR changed since it last looked: the new
+// head and the new diffs of the files that changed.
+func (in Input) PRUpdate(knownHead string, paths []string) string {
+	s := in.S
+	var b strings.Builder
+	fmt.Fprintf(&b, "<pr_update>\nNew commits were pushed since you last looked. Head is now %s (was %s); base %s. "+
+		"Your checkouts (PR branch in your working directory, base in %s) have been moved to these commits, so re-read files instead of relying on what you saw before. What you said earlier about these files may be out of date.\n",
+		short(s.HeadSHA), short(knownHead), short(s.BaseSHA), s.BaseDir())
+	var changed []*diff.File
+	var gone []string
+	for _, p := range paths {
+		if f := in.fileByPath(p); f != nil {
+			changed = append(changed, f)
+		} else {
+			gone = append(gone, p)
+		}
+	}
+	if len(gone) > 0 {
+		b.WriteString("No longer in the PR: " + strings.Join(gone, ", ") + "\n")
+	}
+	if len(changed) > 0 {
+		b.WriteString("Changed or added files, with their new diffs:\n" + Diffs(changed, in.Budget/2, in.Budget/8))
+	}
+	b.WriteString("</pr_update>\n\n")
+	return b.String()
+}
+
 // Opening builds the first message of the review conversation: the PR, the
 // reviewer's review.md, and the request for an overview plus findings.
 func (in Input) Opening() string {
@@ -79,10 +107,11 @@ func (in Input) Opening() string {
 	fmt.Fprintf(&b, "You are helping me review GitHub pull request %s#%d: %q by %s.\n", s.Repo, s.Number, s.Title, s.Author)
 	fmt.Fprintf(&b, "Base: %s (%s). Head: %s (%s).\n", s.BaseRef, short(s.BaseSHA), s.HeadRef, short(s.HeadSHA))
 	if s.RepoAccess {
-		fmt.Fprintf(&b, "You are running in a local checkout of the repo. The working tree may NOT be on the PR branch, "+
-			"so read PR versions of files with `git show %s:<path>` (new) or `git show %s:<path>` (old). "+
-			"Look at surrounding code whenever it helps. Other git worktrees of this repo are readable too (git worktree list). "+
-			"To run git in another directory use `git -C <dir> ...`, not `cd <dir> && git ...` (that form is blocked).\n", short(s.HeadSHA), short(s.BaseSHA))
+		fmt.Fprintf(&b, "Your working directory is a checkout of the PR branch at %s, so the files there are exactly the PR's code: read and search them freely. "+
+			"The branch it targets (%s, %s) is checked out at %s, for comparing with how things were before. "+
+			"Both are copies kept just for this review and kept in sync with GitHub; don't edit them unless I ask. "+
+			"git show <sha>:<path> works too. To run git in another directory use `git -C <dir> ...`, not `cd <dir> && git ...` (that form is blocked). "+
+			"I review in a terminal tool, not in an editor: ignore any editor or IDE context about open files or selections.\n", short(s.HeadSHA), s.BaseRef, short(s.BaseSHA), s.BaseDir())
 	}
 	b.WriteString("\nThis is one ongoing conversation for the whole review. I'll send follow-up questions here, often pointing at a file, folder or line range with an @reference like @src/auth/login.go:12-20 (new-side line numbers unless marked old).\n\n")
 	if strings.TrimSpace(s.Body) != "" {
@@ -186,9 +215,58 @@ func (in Input) RefBlock(r *session.Ref) string {
 
 // Quick actions offered in the ask box.
 var QuickActions = []struct{ Label, Question string }{
-	{"explain this", "Explain this change: what it does, why it was likely made, and how it fits with the rest of the code. Point out anything surprising."},
-	{"summarize changes", "Summarize the changes here as a short list grouped by intent."},
+	{"explain this", ""}, // built by Quick, depends on whether the file is new
+	{"summarize changes", "Explain the changes this PR makes here: what behaviour was there before, what it does now, and why it was likely changed. Group them by intent as a short list, and call out anything risky or surprising."},
 	{"find problems", "Find problems here: bugs, edge cases, missing error handling, security or performance issues, and anything that breaks my review.md. For each, give path:line, why it matters, and a fix."},
+}
+
+// Quick returns the question for quick action i about ref r.
+func (in Input) Quick(i int, r *session.Ref) string {
+	if i != 0 {
+		return QuickActions[i].Question
+	}
+	return in.explain(r)
+}
+
+const explainExisting = "This file existed before the PR. First explain the file as it was before (the base version: %s): what it is for, what its main functions and types do, and how the rest of the codebase uses it. Then, separately, explain the behaviour this PR adds or changes in it (the PR version: %s). Keep the two parts clearly apart."
+const explainNew = "This file is new in this PR. Explain what it does: what it is for, its main functions and types, and where the rest of the code uses it (%s)."
+const explainDeleted = "This PR deletes this file. Explain what it did (%s), what used it, and what replaces it now, if anything."
+
+func (in Input) explain(r *session.Ref) string {
+	s := in.S
+	if r == nil || r.Kind != "file" {
+		return "Explain what this code is for, not just the diff. For files that existed before the PR: first explain what they did before (base version, under " + s.BaseDir() + "), then separately the behaviour this PR adds or changes (PR version, in your working directory). For files new in this PR: explain what they do. Also say what the folder or module as a whole is responsible for."
+	}
+	f := in.fileByPath(r.Path)
+	var q string
+	switch {
+	case f != nil && f.Status == diff.Added:
+		q = fmt.Sprintf(explainNew, in.headFile(r.Path))
+	case f != nil && f.Status == diff.Deleted:
+		q = fmt.Sprintf(explainDeleted, in.baseFile(r.Path))
+	default:
+		old := r.Path
+		if f != nil && f.OldPath != "" {
+			old = f.OldPath
+		}
+		q = fmt.Sprintf(explainExisting, in.baseFile(old), in.headFile(r.Path))
+		if old != r.Path {
+			q += " It was renamed from " + old + "."
+		}
+	}
+	if r.Start > 0 {
+		q += " Focus on the lines I'm looking at and what they do, using the rest of the file for context."
+	}
+	return q
+}
+
+// headFile and baseFile say where the agent finds a file's two versions.
+func (in Input) headFile(p string) string {
+	return p + " in your working directory, or git show " + short(in.S.HeadSHA) + ":" + p
+}
+
+func (in Input) baseFile(p string) string {
+	return filepath.Join(in.S.BaseDir(), p) + ", or git show " + short(in.S.BaseSHA) + ":" + p
 }
 
 // Chat builds a follow-up message.

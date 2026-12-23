@@ -1,0 +1,32 @@
+# Builds peak for macOS and Linux when a tag like v0.1.0 is pushed.
+# Archive names (peak_<version>_<os>_<arch>.tar.gz) are what install.sh and
+# `peak update` look for: keep them in step.
+version: 2
+
+builds:
+  - main: ./cmd/peak
+    binary: peak
+    env:
+      - CGO_ENABLED=0
+    goos: [darwin, linux]
+    goarch: [amd64, arm64]
+    ldflags:
+      - -s -w
+      - -X github.com/strikeraryu/peak/internal/version.Version={{.Tag}}
+      - -X github.com/strikeraryu/peak/internal/version.Commit={{.Commit}}
+      - -X github.com/strikeraryu/peak/internal/version.Date={{.Date}}
+
+archives:
+  - formats: [tar.gz]
+    name_template: "peak_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - README.md
+      - LICENSE
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  sort: asc
+  filters:
+    exclude: ["^docs:", "^test:"]

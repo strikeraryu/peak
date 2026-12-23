@@ -19,9 +19,7 @@ var (
 	cDelBg    = lipgloss.Color("#3a1a20")
 	cDelBgHi  = lipgloss.Color("#5a2530")
 	cCursorBg = lipgloss.Color("#2a2f45")
-	cSelBg    = lipgloss.Color("#33304a")
 	cHeaderBg = lipgloss.Color("#1f2335")
-	cBorder   = lipgloss.Color("#3b3f51")
 )
 
 var (
@@ -45,16 +43,6 @@ var (
 	sStatus   = lipgloss.NewStyle().Foreground(cFg).Background(cHeaderBg)
 	sStatusHi = lipgloss.NewStyle().Foreground(cAccent).Background(cHeaderBg).Bold(true)
 )
-
-func statusColor(state string) lipgloss.Style {
-	switch state {
-	case "reviewed":
-		return sGreen
-	case "attention":
-		return sYellow
-	}
-	return sDim
-}
 
 func commentStatusStyle(st string) lipgloss.Style {
 	switch st {

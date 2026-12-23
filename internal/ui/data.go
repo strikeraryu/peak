@@ -5,19 +5,21 @@ import (
 	"sort"
 	"strings"
 
-	"peak/internal/diff"
-	"peak/internal/filter"
-	"peak/internal/session"
+	"github.com/strikeraryu/peak/internal/diff"
+	"github.com/strikeraryu/peak/internal/filter"
+	"github.com/strikeraryu/peak/internal/session"
 )
 
 // section ids
 const (
 	secToReview = iota
+	secWatch
 	secReviewed
 	secHidden
+	numSections
 )
 
-var sectionNames = []string{"TO REVIEW", "REVIEWED", "FILTERED OUT"}
+var sectionNames = []string{"TO REVIEW", "WATCH", "REVIEWED", "FILTERED OUT"}
 
 // stat is a files/additions/deletions triple.
 type stat struct{ files, add, del int }
@@ -30,8 +32,8 @@ func (s *stat) addFile(f *diff.File) {
 
 // stats are the four summary lines.
 type stats struct {
-	all, filtered, toReview, reviewed stat
-	hiddenBy                          map[string]int
+	all, filtered, toReview, watch, reviewed stat
+	hiddenBy                                 map[string]int
 }
 
 // treeNode is a folder or file in the explorer tree.
@@ -48,9 +50,9 @@ type treeNode struct {
 
 // layoutData is recomputed whenever files, states, filters or scope change.
 type layoutData struct {
-	sections [3][]int       // file indexes per section, in tree order
-	trees    [3]*treeNode   // explorer trees per section
-	hidden   map[int]string // file index -> filter reason
+	sections [numSections][]int     // file indexes per section, in tree order
+	trees    [numSections]*treeNode // explorer trees per section
+	hidden   map[int]string         // file index -> filter reason
 	stats    stats
 }
 
@@ -67,7 +69,7 @@ func (m *reviewModel) recompute() {
 	var d layoutData
 	d.hidden = map[int]string{}
 	d.stats.hiddenBy = map[string]int{}
-	var buckets [3][]int
+	var buckets [numSections][]int
 	for i, f := range m.files {
 		p := f.Path()
 		if !sc.Contains(p) {
@@ -81,15 +83,19 @@ func (m *reviewModel) recompute() {
 			continue
 		}
 		d.stats.filtered.addFile(f)
-		if m.sess.State(p) == session.Reviewed {
+		switch m.sess.State(p) {
+		case session.Reviewed:
 			d.stats.reviewed.addFile(f)
 			buckets[secReviewed] = append(buckets[secReviewed], i)
-		} else {
+		case session.Watch:
+			d.stats.watch.addFile(f)
+			buckets[secWatch] = append(buckets[secWatch], i)
+		default:
 			d.stats.toReview.addFile(f)
 			buckets[secToReview] = append(buckets[secToReview], i)
 		}
 	}
-	for s := 0; s < 3; s++ {
+	for s := 0; s < numSections; s++ {
 		t := m.buildTree(buckets[s])
 		d.trees[s] = t
 		var order []int
@@ -241,8 +247,11 @@ func (m *reviewModel) sectionOf(i int) int {
 	if _, ok := m.data.hidden[i]; ok {
 		return secHidden
 	}
-	if m.sess.State(m.files[i].Path()) == session.Reviewed {
+	switch m.sess.State(m.files[i].Path()) {
+	case session.Reviewed:
 		return secReviewed
+	case session.Watch:
+		return secWatch
 	}
 	return secToReview
 }
@@ -256,17 +265,4 @@ func (m *reviewModel) sectionVisible(s int) bool {
 		return m.sess.Filters.ShowHidden
 	}
 	return true
-}
-
-// filesUnder returns visible file indexes under a folder path (any section).
-func (m *reviewModel) filesUnder(dir string) []int {
-	var out []int
-	for s := 0; s < 3; s++ {
-		for _, i := range m.data.sections[s] {
-			if strings.HasPrefix(m.files[i].Path(), dir+"/") {
-				out = append(out, i)
-			}
-		}
-	}
-	return out
 }

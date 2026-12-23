@@ -10,9 +10,9 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
 
-	"peak/internal/config"
-	"peak/internal/diff"
-	"peak/internal/session"
+	"github.com/strikeraryu/peak/internal/config"
+	"github.com/strikeraryu/peak/internal/diff"
+	"github.com/strikeraryu/peak/internal/session"
 )
 
 func testModel(t *testing.T, w, h int) *reviewModel {
@@ -164,9 +164,9 @@ func TestRenderScreens(t *testing.T) {
 		}
 
 		// Comments tab, approve, and the comment box in the stream.
-		key(m, "c")
+		key(m, "S")
 		if m.tab != tabComments || m.focus != paneAgent {
-			t.Fatal("c should open the comments tab")
+			t.Fatal("S should open the comments tab")
 		}
 		key(m, "y")
 		if m.sess.Comments[0].Status != session.CApproved {

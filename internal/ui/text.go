@@ -206,7 +206,10 @@ func box(title string, lines []string, w, h int, focused bool) []string {
 	out := make([]string, 0, h)
 	if title != "" {
 		t := trunc(" "+title+" ", inner-1)
-		out = append(out, bc.Render("╭─")+tc.Render(t)+bc.Render(strings.Repeat("─", max(inner-1-width(t), 0))+"╮"))
+		if !strings.Contains(title, "\x1b") { // styled titles (keyTitle) bring their own colours
+			t = tc.Render(t)
+		}
+		out = append(out, bc.Render("╭─")+t+bc.Render(strings.Repeat("─", max(inner-1-width(t), 0))+"╮"))
 	} else {
 		out = append(out, bc.Render("╭"+strings.Repeat("─", inner)+"╮"))
 	}
@@ -277,4 +280,27 @@ func plainPreview(s string) string {
 	l = strings.TrimLeft(l, "#> ")
 	l = strings.TrimPrefix(strings.TrimPrefix(l, "- "), "* ")
 	return mdMarks.Replace(l)
+}
+
+// sTitleKey marks the letter of a panel title that is its toggle key.
+var sTitleKey = lipgloss.NewStyle().Foreground(cYellow).Bold(true).Underline(true)
+
+// keyTitle renders a panel title with the letter of its toggle key
+// highlighted (Explore, Agent, Staged Comments), in the box's title colours.
+func keyTitle(word, key string, focused bool) string {
+	tc := sDim
+	if focused {
+		tc = sAccentB
+	}
+	i := -1
+	if len(key) == 1 {
+		i = strings.Index(word, key)
+		if i < 0 {
+			i = strings.Index(strings.ToLower(word), strings.ToLower(key))
+		}
+	}
+	if i < 0 {
+		return tc.Render(word)
+	}
+	return tc.Render(word[:i]) + sTitleKey.Render(word[i:i+1]) + tc.Render(word[i+1:])
 }

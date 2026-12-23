@@ -102,28 +102,35 @@ func Default() *Config {
 	}
 }
 
-// Path returns the config file location.
+// Path returns the config file location, the first that applies:
+//
+//  1. $PEAK_CONFIG
+//  2. ~/.config/peak/config.toml (or $XDG_CONFIG_HOME/peak), if it exists,
+//     e.g. linked from a dotfiles repo
+//  3. ~/.peak/config.toml (or $PEAK_HOME/config.toml), the default
 func Path() string {
 	if p := os.Getenv("PEAK_CONFIG"); p != "" {
 		return p
 	}
-	// XDG-style ~/.config on macOS too, which is what terminal users expect.
 	dir := os.Getenv("XDG_CONFIG_HOME")
 	if dir == "" {
 		home, _ := os.UserHomeDir()
 		dir = filepath.Join(home, ".config")
 	}
-	p := filepath.Join(dir, "peak", "config.toml")
-	// Move a config from the tool's old name (prr) the first time.
-	if _, err := os.Stat(p); os.IsNotExist(err) {
-		old := filepath.Join(dir, "prr")
-		if fi, err := os.Stat(old); err == nil && fi.IsDir() {
-			if _, err := os.Stat(filepath.Join(dir, "peak")); os.IsNotExist(err) {
-				_ = os.Rename(old, filepath.Join(dir, "peak"))
-			}
-		}
+	if p := filepath.Join(dir, "peak", "config.toml"); exists(p) {
+		return p
 	}
-	return p
+	home := os.Getenv("PEAK_HOME")
+	if home == "" {
+		h, _ := os.UserHomeDir()
+		home = filepath.Join(h, ".peak")
+	}
+	return filepath.Join(home, "config.toml")
+}
+
+func exists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
 }
 
 // Load reads the config file, falling back to defaults for missing values.

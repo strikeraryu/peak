@@ -1,17 +1,26 @@
 package session
 
 import (
+	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
 )
+
+func TestMain(m *testing.M) {
+	home, _ := os.MkdirTemp("", "peak-home-")
+	os.Setenv("PEAK_HOME", home)
+	code := m.Run()
+	os.RemoveAll(home)
+	os.Exit(code)
+}
 
 func TestRoundTrip(t *testing.T) {
 	root := t.TempDir()
 	s := New(root, "cli/cli", 9000)
 	s.Title = "PoC"
 	s.SetState("a.go", Reviewed, "h1")
-	s.SetState("b.go", Attention, "h2")
+	s.SetState("b.go", "attention", "h2") // a state peak no longer has
 	s.Filters.Presets["tests"] = true
 	s.Filters.Globs = []string{"migrations/**"}
 	s.Scopes = []Scope{{Kind: "dir", Path: "pkg"}, {Kind: "file", Path: "pkg/a.go"}}
@@ -30,11 +39,11 @@ func TestRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, err := Load(filepath.Join(Root(root), s.ID))
+	got, err := Load(filepath.Join(Root(), s.ID))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.State("a.go") != Reviewed || got.State("b.go") != Attention || got.State("c.go") != Unreviewed {
+	if got.State("a.go") != Reviewed || got.State("b.go") != Unreviewed || got.State("c.go") != Unreviewed {
 		t.Fatal("file states not restored")
 	}
 	if !reflect.DeepEqual(got.Scopes, s.Scopes) || got.Scope().Path != "pkg/a.go" {
@@ -57,14 +66,20 @@ func TestRoundTrip(t *testing.T) {
 	if d, _ := got.LoadDiff(); d == "" {
 		t.Fatal("diff not cached")
 	}
-	list, _ := List(root)
+	if !Exists(s.ID) || filepath.Dir(got.Path()) != Root() {
+		t.Fatal("session should live in ~/.peak/sessions:", got.Path())
+	}
+	list, _ := List("cli/cli", "/elsewhere")
 	if len(list) != 1 {
 		t.Fatalf("list: %d", len(list))
 	}
 	if err := Delete(got); err != nil {
 		t.Fatal(err)
 	}
-	if list, _ := List(root); len(list) != 0 {
+	if list, _ := List("other/repo", "/elsewhere"); len(list) != 0 {
+		t.Fatal("sessions of other repos shouldn't be listed")
+	}
+	if list, _ := List("cli/cli", root); len(list) != 0 {
 		t.Fatal("delete failed")
 	}
 }

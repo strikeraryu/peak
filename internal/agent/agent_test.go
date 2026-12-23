@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"peak/internal/diff"
-	"peak/internal/session"
+	"github.com/strikeraryu/peak/internal/diff"
+	"github.com/strikeraryu/peak/internal/session"
 )
 
 func files(t *testing.T) []*diff.File {

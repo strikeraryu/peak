@@ -7,8 +7,8 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"peak/internal/gh"
-	"peak/internal/session"
+	"github.com/strikeraryu/peak/internal/gh"
+	"github.com/strikeraryu/peak/internal/session"
 )
 
 // --- submitting comments ---
@@ -38,7 +38,7 @@ func (m *reviewModel) approvedComments() []*session.Comment {
 func (m *reviewModel) confirmSubmit() {
 	cs := m.approvedComments()
 	if len(cs) == 0 {
-		m.flashErr("no approved comments · approve comments with y in the comments panel first")
+		m.flashAgentErr("no approved comments · y approves one")
 		return
 	}
 	if m.submitting {
@@ -69,7 +69,7 @@ func (m *reviewModel) submit(cs []*session.Comment) tea.Cmd {
 		c.Error = ""
 	}
 	m.save()
-	m.flash("posting review…")
+	m.flashAgent("posting review…")
 	ref, commit := m.ref, m.sess.HeadSHA
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -118,10 +118,10 @@ func (m *reviewModel) onSubmitted(msg submitMsg) {
 	m.save()
 	switch {
 	case bad == 0 && msg.batchErr == nil:
-		m.flash(fmt.Sprintf("review posted with %s", plural(ok, "comment", "comments")))
+		m.flashAgent(fmt.Sprintf("review posted with %s", plural(ok, "comment", "comments")))
 	case bad == 0:
-		m.flash(fmt.Sprintf("posted %s individually", plural(ok, "comment", "comments")))
+		m.flashAgent(fmt.Sprintf("posted %s individually", plural(ok, "comment", "comments")))
 	default:
-		m.flashErr(fmt.Sprintf("posted %d, %d rejected · see the comments panel", ok, bad))
+		m.flashAgentErr(fmt.Sprintf("posted %d · %d rejected, see the list", ok, bad))
 	}
 }

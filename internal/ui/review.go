@@ -3,6 +3,10 @@ package ui
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 	"time"
 
@@ -10,10 +14,10 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
 
-	"peak/internal/config"
-	"peak/internal/diff"
-	"peak/internal/gh"
-	"peak/internal/session"
+	"github.com/strikeraryu/peak/internal/config"
+	"github.com/strikeraryu/peak/internal/diff"
+	"github.com/strikeraryu/peak/internal/gh"
+	"github.com/strikeraryu/peak/internal/session"
 )
 
 type pane int
@@ -52,6 +56,7 @@ type reviewModel struct {
 	width, height int
 	focus         pane
 	showExplorer  bool
+	uiRestored    bool // panels came from the session, not the defaults
 	showAgent     bool
 	maximized     bool
 	tab           rightTab
@@ -82,31 +87,47 @@ type reviewModel struct {
 	collapsed map[string]bool
 
 	// right panel
-	chatSel      int
-	chatScroll   int
-	chatFollow   bool
-	chatJump     bool
-	typing       bool
-	chatInput    textinput.Model
-	commentSel   int
-	detailScroll int
-	summarySel   int
-	summaryTop   int
+	chatSel          int
+	chatScroll       int
+	chatFollow       bool
+	chatJump         bool
+	typing           bool
+	chatInput        textinput.Model
+	mention          mentionState // @ suggestions while typing in the chat
+	hist             chatHistory  // up/down through messages you sent
+	repoFiles        []string     // every file in the PR checkout, for @
+	repoFilesLoading bool
+	refSet           map[string]bool // known paths, for colouring @refs
+	commentSel       int
+	detailScroll     int
+	summarySel       int
+	summaryTop       int
 
 	// the agent conversation: at most one message runs at a time
 	run *running
 
-	overlay    overlay
-	toast      string
-	toastErr   bool
-	toastAt    time.Time
-	newHead    string
-	refreshing bool
-	submitting bool
-	hl         *highlighter
-	md         *mdRenderer
-	spin       int
-	ticking    bool
+	overlay  overlay
+	toast    string
+	toastErr bool
+	toastAt  time.Time
+	// agentNote is a message about the agent, shown in the Agent panel's
+	// bottom border instead of the general one.
+	agentNote     string
+	agentNoteAt   time.Time
+	agentNoteKind noteKind
+	// reviewUndo holds recent presses of r, newest last, for u.
+	reviewUndo []reviewStep
+	// escArmedAt is the first esc to stop the agent, waiting for the second.
+	escArmedAt time.Time
+	// toastPending asks for a redraw once the message has had its time.
+	toastPending bool
+	newHead      string
+	refreshing   bool
+	submitting   bool
+	hl           *highlighter
+	md           *mdRenderer
+	spin         int
+	ticking      bool
 
 	// chat geometry from the last frame, for mouse selection
 	chatPlain      []string
@@ -121,6 +142,8 @@ type reviewModel struct {
 	notice        string
 	noticeAt      time.Time
 	noticePending bool
+
+	blurred bool // the terminal (or tmux pane) isn't focused
 
 	exit exitKind
 }
@@ -148,6 +171,7 @@ func newReviewModel(cfg *config.Config, s *session.Session, files []*diff.File, 
 		expand: map[string]map[int]int{}, content: map[string][]string{}, loading: map[string]bool{},
 		collapsed:  map[string]bool{},
 		chatInput:  newChatInput(),
+		mention:    mentionState{closed: -1},
 		chatFollow: true,
 		hl:         newHighlighter(cfg.Theme),
 		md:         newMDRenderer(),
@@ -164,7 +188,67 @@ func newReviewModel(cfg *config.Config, s *session.Session, files []*diff.File, 
 	if isNew {
 		m.view = viewStream
 	}
+	m.restoreUI()
 	return m
+}
+
+// uiState is the screen as it is now, to store in the session.
+func (m *reviewModel) uiState() session.UI {
+	u := session.UI{Saved: true, Explorer: m.showExplorer, Agent: m.showAgent, Maximized: m.maximized}
+	u.Tab = map[rightTab]string{tabChat: "agent", tabComments: "comments"}[m.tab]
+	u.Focus = map[pane]string{paneExplorer: "explore", paneStream: "diff", paneAgent: "agent"}[m.focus]
+	u.View = map[viewKind]string{viewSummary: "summary", viewStream: "diff"}[m.view]
+	for k, v := range m.collapsed {
+		if v {
+			u.Collapsed = append(u.Collapsed, k)
+		}
+	}
+	sort.Strings(u.Collapsed)
+	return u
+}
+
+// saveUIIfChanged stores panel and focus changes right away, so they
+// survive even if peak is closed without q.
+func (m *reviewModel) saveUIIfChanged() {
+	if m.exit != exitNone {
+		return
+	}
+	if u := m.uiState(); !reflect.DeepEqual(u, m.sess.UI) {
+		m.save()
+	}
+}
+
+// restoreUI puts the screen back the way the session was left.
+func (m *reviewModel) restoreUI() {
+	u := m.sess.UI
+	if !u.Saved {
+		return
+	}
+	m.uiRestored = true
+	m.showExplorer, m.showAgent, m.maximized = u.Explorer, u.Agent, u.Maximized
+	if u.Tab == "comments" {
+		m.tab = tabComments
+	}
+	switch u.View {
+	case "summary":
+		m.view = viewSummary
+	case "diff":
+		m.view = viewStream
+	}
+	switch u.Focus {
+	case "explore":
+		if m.showExplorer {
+			m.focus = paneExplorer
+		}
+	case "agent":
+		if m.showAgent {
+			m.focus = paneAgent
+		}
+	}
+	for _, k := range u.Collapsed {
+		m.collapsed[oldFoldKey(k)] = true
+	}
+	m.buildExplorer()
 }
 
 func (m *reviewModel) init(isNew bool) tea.Cmd {
@@ -175,7 +259,7 @@ func (m *reviewModel) init(isNew bool) tea.Cmd {
 		m.flash(fmt.Sprintf("picking up %s left unfinished when peak closed", plural(n, "message", "messages")))
 	}
 	m.save()
-	cmds = append(cmds, m.pump(), m.ensureTick())
+	cmds = append(cmds, m.pump(), m.ensureTick(), m.toastCmd())
 	return tea.Batch(cmds...)
 }
 
@@ -183,17 +267,18 @@ func (m *reviewModel) init(isNew bool) tea.Cmd {
 
 func (m *reviewModel) save() {
 	m.updateProgress()
+	m.sess.UI = m.uiState()
 	if err := m.sess.Save(); err != nil {
 		m.flashErr("save failed: " + err.Error())
 	}
 }
 
 func (m *reviewModel) flash(s string) {
-	m.toast, m.toastErr, m.toastAt = s, false, time.Now()
+	m.toast, m.toastErr, m.toastAt, m.toastPending = s, false, time.Now(), true
 }
 
 func (m *reviewModel) flashErr(s string) {
-	m.toast, m.toastErr, m.toastAt = s, true, time.Now()
+	m.toast, m.toastErr, m.toastAt, m.toastPending = s, true, time.Now(), true
 }
 
 // invalidate rebuilds every derived structure.
@@ -257,8 +342,11 @@ func (m *reviewModel) streamW() int {
 
 func (m *reviewModel) resize(w, h int) {
 	if !m.sized && w > 0 {
-		// Narrow terminals start with the agent panel tucked away; A shows it.
-		m.showAgent = w >= 110
+		// Narrow terminals start with the agent panel tucked away; A shows
+		// it. A session that was left with it open or closed keeps that.
+		if !m.uiRestored {
+			m.showAgent = w >= 110
+		}
 		m.sized = true
 	}
 	m.width, m.height = w, h
@@ -353,15 +441,16 @@ func (m *reviewModel) setStates(idx []int, state string) {
 	if len(idx) == 0 {
 		return
 	}
-	// Remember where to go next: the first file after the cursor file that
-	// stays in To review.
-	nextFile := -1
+	affected := map[int]bool{}
+	for _, i := range idx {
+		affected[i] = true
+	}
+	// If the diff cursor's file moves to another section (e.g. To review →
+	// Reviewed), the cursor doesn't follow it: it goes on to the next file
+	// that stays where you are reading.
 	cf := m.cursorFile()
-	if m.focus == paneStream && cf >= 0 {
-		affected := map[int]bool{}
-		for _, i := range idx {
-			affected[i] = true
-		}
+	nextFile := -1
+	if cf >= 0 && affected[cf] {
 		order := m.data.sections[m.sectionOf(cf)]
 		pos := -1
 		for k, i := range order {
@@ -369,22 +458,27 @@ func (m *reviewModel) setStates(idx []int, state string) {
 				pos = k
 			}
 		}
-		if pos >= 0 {
-			for k := pos + 1; k < len(order); k++ {
-				if !affected[order[k]] {
-					nextFile = order[k]
-					break
-				}
-			}
-			if nextFile < 0 {
-				for k := pos - 1; k >= 0; k-- {
-					if !affected[order[k]] {
-						nextFile = order[k]
-						break
-					}
-				}
+		for k := pos + 1; pos >= 0 && k < len(order); k++ {
+			if !affected[order[k]] {
+				nextFile = order[k]
+				break
 			}
 		}
+		for k := pos - 1; pos >= 0 && nextFile < 0 && k >= 0; k-- {
+			if !affected[order[k]] {
+				nextFile = order[k]
+				break
+			}
+		}
+	}
+	oldSec := -1
+	if cf >= 0 {
+		oldSec = m.sectionOf(cf)
+	}
+	expRow := m.expCursor
+	off, screenOff := 0, m.cursor-m.top
+	if cf >= 0 {
+		off = m.cursor - m.rowOfFile(cf)
 	}
 	for _, i := range idx {
 		f := m.files[i]
@@ -393,24 +487,93 @@ func (m *reviewModel) setStates(idx []int, state string) {
 	m.recompute()
 	m.buildExplorer()
 	m.buildRows()
-	if m.focus == paneStream && cf >= 0 && state == session.Reviewed && nextFile >= 0 {
-		if r := m.rowOfFile(nextFile); r >= 0 {
-			m.cursor = r
-			m.top = r
-			m.ensureVisible()
-		}
-	} else if cf >= 0 {
-		if r := m.rowOfFile(cf); r >= 0 {
-			m.cursor = r
+	target := cf
+	if cf >= 0 && m.sectionOf(cf) != oldSec && nextFile >= 0 {
+		target = nextFile
+	}
+	if target >= 0 {
+		if r := m.rowOfFile(target); r >= 0 {
+			if target != cf {
+				m.cursor, m.top = r, r
+			} else {
+				// Same file: keep the same line at the same place on screen.
+				m.cursor = clamp(r+off, 0, len(m.rows)-1)
+				m.top = max(m.cursor-screenOff, 0)
+			}
 			m.ensureVisible()
 		}
 	}
-	m.syncExplorer()
+	if m.focus == paneExplorer {
+		// Stay on the same explorer row: it now shows the next item.
+		m.expCursor = clamp(expRow, 0, max(len(m.erows)-1, 0))
+	} else {
+		m.syncExplorer()
+	}
 	m.save()
+}
+
+// reviewStep is one press of r, so u can put it back.
+type reviewStep struct {
+	prev                   map[string]string // path → state before
+	updated                map[string]bool   // paths that had the ↻ updated tag
+	cursor, top, expCursor int
+}
+
+const maxUndo = 50
+
+// undoReview puts back the files the last r changed, and the cursor where
+// it was when you pressed it.
+func (m *reviewModel) undoReview() {
+	if len(m.reviewUndo) == 0 {
+		m.flash("nothing to undo")
+		return
+	}
+	st := m.reviewUndo[len(m.reviewUndo)-1]
+	m.reviewUndo = m.reviewUndo[:len(m.reviewUndo)-1]
+	n := 0
+	for _, f := range m.files {
+		if prev, ok := st.prev[f.Path()]; ok {
+			m.sess.SetState(f.Path(), prev, f.Hash())
+			if st.updated[f.Path()] {
+				if m.sess.Updated == nil {
+					m.sess.Updated = map[string]bool{}
+				}
+				m.sess.Updated[f.Path()] = true
+			}
+			n++
+		}
+	}
+	m.recompute()
+	m.buildExplorer()
+	m.buildRows()
+	m.cursor = clamp(st.cursor, 0, max(len(m.rows)-1, 0))
+	m.top = clamp(st.top, 0, max(len(m.rows)-1, 0))
+	m.ensureVisible()
+	if m.focus == paneExplorer {
+		m.expCursor = clamp(st.expCursor, 0, max(len(m.erows)-1, 0))
+	} else {
+		m.syncExplorer()
+	}
+	m.save()
+	m.flash(fmt.Sprintf("undone · %s back as they were", plural(n, "file", "files")))
 }
 
 // toggleState sets state on files, or clears it when all already have it.
 func (m *reviewModel) toggleState(idx []int, state string) {
+	if len(idx) > 0 {
+		st := reviewStep{prev: map[string]string{}, updated: map[string]bool{}, cursor: m.cursor, top: m.top, expCursor: m.expCursor}
+		for _, i := range idx {
+			p := m.files[i].Path()
+			st.prev[p] = m.sess.State(p)
+			if m.sess.Updated[p] {
+				st.updated[p] = true
+			}
+		}
+		m.reviewUndo = append(m.reviewUndo, st)
+		if len(m.reviewUndo) > maxUndo {
+			m.reviewUndo = m.reviewUndo[1:]
+		}
+	}
 	all := len(idx) > 0
 	for _, i := range idx {
 		if m.sess.State(m.files[i].Path()) != state {
@@ -423,8 +586,7 @@ func (m *reviewModel) toggleState(idx []int, state string) {
 		return
 	}
 	m.setStates(idx, state)
-	label := map[string]string{session.Reviewed: "reviewed", session.Attention: "needs attention"}[state]
-	m.flash(fmt.Sprintf("%s → %s", plural(len(idx), "file", "files"), label))
+	m.flash(fmt.Sprintf("%s → %s", plural(len(idx), "file", "files"), state))
 }
 
 // targetFiles returns the files the current pane points at: a folder's files
@@ -668,14 +830,72 @@ func (m *reviewModel) expandHunk() tea.Cmd {
 
 type objectsMsg struct{ err error }
 
+// fetchObjects downloads the PR's commits and, when the agent may read the
+// repo, moves peak's head and base checkouts to them.
 func (m *reviewModel) fetchObjects() tea.Cmd {
-	dir, ref := m.sess.RepoPath, m.ref
-	pr := &gh.PR{BaseRefOid: m.sess.BaseSHA, HeadRefOid: m.sess.HeadSHA, BaseRefName: m.sess.BaseRef}
+	co := m.checkouts()
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		return objectsMsg{err: gh.FetchObjects(ctx, dir, ref, pr)}
+		return objectsMsg{err: co.sync(ctx)}
 	}
+}
+
+// checkouts captures what syncing needs, so it can run off the UI thread.
+func (m *reviewModel) checkouts() checkouts {
+	s := m.sess
+	return checkouts{
+		repo: s.RepoPath, ref: m.ref, on: s.RepoAccess,
+		pr:   &gh.PR{BaseRefOid: s.BaseSHA, HeadRefOid: s.HeadSHA, BaseRefName: s.BaseRef},
+		head: s.HeadDir(), base: s.BaseDir(),
+	}
+}
+
+type checkouts struct {
+	repo       string
+	ref        gh.PRRef
+	pr         *gh.PR
+	on         bool
+	head, base string
+}
+
+func (c checkouts) sync(ctx context.Context) error {
+	if err := gh.FetchObjects(ctx, c.repo, c.ref, c.pr); err != nil {
+		return err
+	}
+	if !c.on {
+		return nil
+	}
+	if err := gh.SyncWorktree(ctx, c.repo, c.head, c.pr.HeadRefOid); err != nil {
+		return fmt.Errorf("checkout of the PR branch: %w", err)
+	}
+	if err := gh.SyncWorktree(ctx, c.repo, c.base, c.pr.BaseRefOid); err != nil {
+		return fmt.Errorf("checkout of %s: %w", c.pr.BaseRefName, err)
+	}
+	return nil
+}
+
+// checkoutPath is where a PR file lives in peak's checkout of the PR branch
+// (the base checkout for a deleted file), so a pasted path opens the PR's
+// version in an editor. Without the checkout it stays repo-relative.
+func (m *reviewModel) checkoutPath(rel string, deleted bool) string {
+	dir := m.sess.HeadDir()
+	if deleted {
+		dir = m.sess.BaseDir()
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
+		return rel
+	}
+	return filepath.Join(dir, rel)
+}
+
+// deleteSession removes a review and peak's checkouts for it.
+func deleteSession(s *session.Session) error {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	gh.RemoveWorktree(ctx, s.RepoPath, s.HeadDir())
+	gh.RemoveWorktree(ctx, s.RepoPath, s.BaseDir())
+	return session.Delete(s)
 }
 
 type headTickMsg struct{}
@@ -723,22 +943,49 @@ func (m *reviewModel) refresh() tea.Cmd {
 	}
 }
 
-func (m *reviewModel) applyRefresh(msg refreshMsg) {
+func (m *reviewModel) applyRefresh(msg refreshMsg) tea.Cmd {
 	m.refreshing = false
 	if msg.err != nil {
 		m.flashErr("refresh failed: " + msg.err.Error())
-		return
+		return nil
 	}
 	files, err := diff.Parse(msg.diff)
 	if err != nil {
 		m.flashErr("could not parse diff: " + err.Error())
-		return
+		return nil
 	}
 	s := m.sess
-	reset := 0
+	oldHead := s.HeadSHA
+	oldByPath := map[string]*diff.File{}
+	for _, f := range m.files {
+		oldByPath[f.Path()] = f
+	}
 	byPath := map[string]*diff.File{}
 	for _, f := range files {
 		byPath[f.Path()] = f
+	}
+
+	// Files that changed, were added or were removed.
+	var changed []string
+	for p, nf := range byPath {
+		if of := oldByPath[p]; of == nil || of.Hash() != nf.Hash() {
+			changed = append(changed, p)
+		}
+	}
+	for p := range oldByPath {
+		if byPath[p] == nil {
+			changed = append(changed, p)
+		}
+	}
+	sortStrings(changed)
+
+	// Reviewed and Watch files that changed go back to To review, tagged
+	// ↻ updated until marked again.
+	reset := 0
+	for p := range s.Updated {
+		if byPath[p] == nil {
+			delete(s.Updated, p)
+		}
 	}
 	for p, fs := range s.Files {
 		nf := byPath[p]
@@ -748,39 +995,109 @@ func (m *reviewModel) applyRefresh(msg refreshMsg) {
 		}
 		if fs.PatchHash != "" && fs.PatchHash != nf.Hash() {
 			delete(s.Files, p)
+			if s.Updated == nil {
+				s.Updated = map[string]bool{}
+			}
+			s.Updated[p] = true
 			reset++
 		}
 	}
+
+	// Keep unposted comments on the same code: find their line's text in
+	// the new diff, nearest to where it was.
+	moved, lost := 0, 0
+	for _, c := range s.Comments {
+		if c.Status == session.CPosted || c.Status == session.CPosting || c.Status == session.CDismissed {
+			continue
+		}
+		nf, of := byPath[c.Path], oldByPath[c.Path]
+		if nf == nil {
+			c.Error = "file is no longer in the PR"
+			lost++
+			continue
+		}
+		text, had := "", false
+		if of != nil {
+			text, had = of.LineText(c.Side, c.Line)
+		}
+		if t, ok := nf.LineText(c.Side, c.Line); ok && (!had || t == text) {
+			c.Error = clearLineError(c.Error)
+			continue // same line, same code
+		}
+		if had {
+			if n, ok := nf.FindLine(c.Side, text, c.Line); ok {
+				if c.StartLine > 0 {
+					c.StartLine += n - c.Line
+				}
+				c.Line = n
+				c.Error = clearLineError(c.Error)
+				moved++
+				continue
+			}
+		}
+		c.Error = "its line changed or is gone; press " + m.keys.key(aRelocate) + " to move it"
+		lost++
+	}
+
 	s.Title, s.Body, s.URL = msg.pr.Title, msg.pr.Body, msg.pr.URL
 	s.BaseSHA, s.HeadSHA = msg.pr.BaseRefOid, msg.pr.HeadRefOid
 	_ = s.SaveDiff(msg.diff)
-	m.files = files
+	m.files, m.refSet = files, nil
 	m.byPath = map[string]int{}
 	for i, f := range files {
 		m.byPath[f.Path()] = i
 	}
-	// Flag comments whose location no longer exists.
-	for _, c := range s.Comments {
-		if c.Status == session.CPosted || c.Status == session.CDismissed {
-			continue
+
+	// The agent gets the changes with the next message.
+	if len(changed) > 0 && len(s.Chat.Turns) > 0 {
+		if s.Chat.KnownHead == "" {
+			s.Chat.KnownHead = oldHead
 		}
-		f := byPath[c.Path]
-		if f == nil || !f.HasLine(c.Side, c.Line) {
-			c.Error = "line is no longer in the diff; press " + m.keys.key(aRelocate) + " to move it"
-		} else if strings.HasPrefix(c.Error, "line is no longer") {
-			c.Error = ""
+		seen := map[string]bool{}
+		for _, p := range s.Chat.StalePaths {
+			seen[p] = true
+		}
+		for _, p := range changed {
+			if !seen[p] {
+				s.Chat.StalePaths = append(s.Chat.StalePaths, p)
+			}
 		}
 	}
+
 	m.newHead = ""
 	m.expand = map[string]map[int]int{}
 	m.boxCache = map[string][]string{}
+	m.content = map[string][]string{}
 	m.invalidate()
 	m.save()
+
+	parts := []string{fmt.Sprintf("refreshed · %s changed", plural(len(changed), "file", "files"))}
 	if reset > 0 {
-		m.flash(fmt.Sprintf("refreshed · %s changed since you marked them and went back to To review", plural(reset, "file", "files")))
-	} else {
-		m.flash("refreshed · no reviewed files changed")
+		parts = append(parts, fmt.Sprintf("%d back to To review (↻ updated)", reset))
 	}
+	if moved > 0 {
+		parts = append(parts, fmt.Sprintf("%s moved with its code", plural(moved, "comment", "comments")))
+	}
+	if lost > 0 {
+		parts = append(parts, fmt.Sprintf("%s need a new line (%s)", plural(lost, "comment", "comments"), m.keys.key(aComments)))
+	}
+	if len(s.Chat.StalePaths) > 0 {
+		parts = append(parts, "the agent gets the changes with your next message")
+	}
+	if lost > 0 {
+		m.flashErr(strings.Join(parts, " · "))
+	} else {
+		m.flash(strings.Join(parts, " · "))
+	}
+	// Download the new commits so expanding context and git show work.
+	return m.fetchObjects()
+}
+
+func clearLineError(e string) string {
+	if strings.HasPrefix(e, "line is no longer") || strings.HasPrefix(e, "its line changed") || strings.HasPrefix(e, "file is no longer") {
+		return ""
+	}
+	return e
 }
 
 // --- tick for spinners ---
@@ -829,7 +1146,7 @@ func (m *reviewModel) update(msg tea.Msg) tea.Cmd {
 	case objectsMsg:
 		m.objectsOK = msg.err == nil
 		if msg.err != nil {
-			m.flashErr("could not fetch PR commits (agent can still use the diff): " + firstLine(msg.err.Error()))
+			m.flashErr("could not prepare the PR's code (agent can still use the diff): " + firstLine(msg.err.Error()))
 		}
 	case headTickMsg:
 		cmds = append(cmds, m.checkHead(), headTicker())
@@ -839,16 +1156,36 @@ func (m *reviewModel) update(msg tea.Msg) tea.Cmd {
 			m.buildRows()
 		}
 	case refreshMsg:
-		m.applyRefresh(msg)
+		cmds = append(cmds, m.applyRefresh(msg))
 	case submitMsg:
 		m.onSubmitted(msg)
 	case tea.KeyMsg:
+		// Keys only reach the focused pane, so a key means we have focus
+		// even if the terminal never sent a focus event.
+		m.blurred = false
 		cmds = append(cmds, m.handleKey(msg))
+		m.saveUIIfChanged()
 	case tea.MouseMsg:
+		defer m.saveUIIfChanged()
+		// A click focuses the pane (tmux and most terminals); the wheel
+		// can scroll an unfocused pane, so it doesn't count.
+		if msg.Action == tea.MouseActionPress && msg.Button != tea.MouseButtonWheelUp && msg.Button != tea.MouseButtonWheelDown {
+			m.blurred = false
+		}
 		cmds = append(cmds, m.handleMouse(msg))
+	case repoFilesMsg:
+		m.repoFiles, m.repoFilesLoading, m.refSet = msg.files, false, nil
+		if m.typing {
+			m.mention.items = nil
+			m.updateMention()
+		}
 	case noticeDoneMsg:
+	case tea.FocusMsg:
+		m.blurred = false
+	case tea.BlurMsg:
+		m.blurred = true
 	}
-	cmds = append(cmds, m.pump(), m.ensureTick(), m.noticeCmd())
+	cmds = append(cmds, m.pump(), m.ensureTick(), m.noticeCmd(), m.toastCmd())
 	return tea.Batch(cmds...)
 }
 
@@ -903,7 +1240,7 @@ func (m *reviewModel) handleMouse(msg tea.MouseMsg) tea.Cmd {
 			m.focus = paneAgent
 			if row == -1 { // the panel's top border holds the tab titles
 				rel := x - (m.width - m.agentW()) - 3
-				chatW := width(strings.SplitN(m.agentTitle(), " Comments", 2)[0])
+				chatW := width(strings.SplitN(ansi.Strip(m.agentTitle(false)), " Staged", 2)[0])
 				if rel <= chatW {
 					m.tab = tabChat
 				} else {
@@ -940,6 +1277,9 @@ func (m *reviewModel) handleKey(msg tea.KeyMsg) tea.Cmd {
 		return m.typingKey(msg)
 	}
 	k := msg.String()
+	if cmd, ok := m.escToStop(k); ok {
+		return cmd
+	}
 	if m.view == viewSummary && m.focus == paneStream {
 		if cmd, ok := m.summaryKey(k); ok {
 			return cmd
@@ -960,13 +1300,37 @@ func (m *reviewModel) handleKey(msg tea.KeyMsg) tea.Cmd {
 		if cmd, ok := m.agentKey(k); ok {
 			return cmd
 		}
-		// esc leaves the panel (after un-maximizing).
+		// esc leaves Staged Comments (after un-maximizing). In the Agent
+		// chat it's only for stopping the agent, so idle it does nothing.
 		if m.keys.is(k, aWiden) && !m.maximized {
-			m.focus = paneStream
+			if m.tab != tabChat {
+				m.focus = paneStream
+			}
 			return nil
 		}
 	}
 	return m.globalKey(k)
+}
+
+// escStopFor is how long the first esc waits for the second one.
+const escStopFor = 3 * time.Second
+
+// escToStop: in the Agent chat (not typing), while the agent is answering,
+// the first esc asks and a second esc stops it. Any other key forgets.
+func (m *reviewModel) escToStop(k string) (tea.Cmd, bool) {
+	t := m.runningTurn()
+	if !m.keys.is(k, aWiden) || t == nil || m.focus != paneAgent || m.tab != tabChat {
+		m.escArmedAt = time.Time{}
+		return nil, false
+	}
+	if !m.escArmedAt.IsZero() && time.Since(m.escArmedAt) < escStopFor {
+		m.escArmedAt = time.Time{}
+		m.cancelTurn(t)
+		return nil, true
+	}
+	m.escArmedAt = time.Now()
+	m.promptAgent("press esc again to stop the agent")
+	return nil, true
 }
 
 func (m *reviewModel) globalKey(k string) tea.Cmd {
@@ -1030,9 +1394,15 @@ func (m *reviewModel) globalKey(k string) tea.Cmd {
 			m.flash(fmt.Sprintf("filters on · %d hidden", m.data.stats.all.files-m.data.stats.filtered.files))
 		}
 	case km.is(k, aToggleExpl):
-		m.showExplorer = !m.showExplorer
-		if !m.showExplorer && m.focus == paneExplorer {
+		// Like A: go to Explore (showing it if hidden); if you're already
+		// in it, hide it.
+		if m.focus == paneExplorer && m.panelShown(paneExplorer) {
+			m.showExplorer = false
 			m.focus = paneStream
+		} else {
+			m.showExplorer = true
+			m.focus = paneExplorer
+			m.syncExplorer()
 		}
 		m.maximized = false
 		m.buildRows()
@@ -1152,29 +1522,37 @@ func (m *reviewModel) streamKey(k string) (tea.Cmd, bool) {
 	case km.is(k, aReviewed):
 		idx, _ := m.targetFiles()
 		m.toggleState(idx, session.Reviewed)
-	case km.is(k, aAttention):
+	case km.is(k, aWatch):
 		idx, _ := m.targetFiles()
-		m.toggleState(idx, session.Attention)
-	case km.is(k, aClearState):
-		idx, _ := m.targetFiles()
-		m.setStates(idx, session.Unreviewed)
+		m.toggleState(idx, session.Watch)
+	case km.is(k, aUndoReview):
+		m.undoReview()
 	case km.is(k, aFocus):
 		if fi := m.cursorFile(); fi >= 0 {
 			m.pushScope(session.Scope{Kind: "file", Path: m.files[fi].Path()})
 		}
 	case km.is(k, aExpand):
+		// On a comment in the diff, e edits it; elsewhere it expands context.
+		if m.cursor < len(m.rows) && m.rows[m.cursor].kind == rComment {
+			if c := m.sess.Comment(m.rows[m.cursor].cid); c != nil {
+				m.editComment(c)
+				return nil, true
+			}
+		}
 		return m.expandHunk(), true
 	case km.is(k, aCopyPath):
 		if fi := m.cursorFile(); fi >= 0 {
-			m.copy(m.files[fi].Path(), m.files[fi].Path())
+			f := m.files[fi]
+			m.copy(m.checkoutPath(f.Path(), f.Status == diff.Deleted), f.Path())
 		}
 	case km.is(k, aCopyPathLine):
 		if fi := m.cursorFile(); fi >= 0 {
-			p := m.files[fi].Path()
+			f := m.files[fi]
+			p, label := m.checkoutPath(f.Path(), f.Status == diff.Deleted), f.Path()
 			if _, line, ok := m.target(m.rows[m.cursor]); ok {
-				p = fmt.Sprintf("%s:%d", p, line)
+				p, label = fmt.Sprintf("%s:%d", p, line), fmt.Sprintf("%s:%d", label, line)
 			}
-			m.copy(p, p)
+			m.copy(p, label)
 		}
 	case km.is(k, aVisual):
 		if m.visual >= 0 {
@@ -1245,7 +1623,7 @@ func (m *reviewModel) newComment() {
 		}
 		m.sess.Comments = append(m.sess.Comments, c)
 		m.afterCommentsChanged()
-		m.flash("comment added · approve it in the comments panel (" + m.keys.key(aComments) + ")")
+		m.flash("comment added · approve it in Staged Comments (" + m.keys.key(aComments) + ")")
 	})
 }
 
@@ -1299,46 +1677,18 @@ func (m *reviewModel) explorerKey(k string) (tea.Cmd, bool) {
 		m.expCursor = len(m.erows) - 1
 	case km.is(k, aSelect), km.is(k, aFold):
 		return m.explorerSelect(), true
-	case km.is(k, aRight):
-		if m.expCursor < len(m.erows) {
-			r := m.erows[m.expCursor]
-			if r.kind == eDir && m.collapsed[collapseKey(r.sec, r.node.path)] {
-				m.collapsed[collapseKey(r.sec, r.node.path)] = false
-				m.buildExplorer()
-				return nil, true
-			}
-			if r.kind == eFile {
-				m.gotoFile(r.node.file, true)
-				return nil, true
-			}
-		}
-		return nil, false
-	case km.is(k, aLeft):
-		if m.expCursor < len(m.erows) {
-			r := m.erows[m.expCursor]
-			if r.kind == eDir && !m.collapsed[collapseKey(r.sec, r.node.path)] {
-				m.collapsed[collapseKey(r.sec, r.node.path)] = true
-				m.buildExplorer()
-				return nil, true
-			}
-			// Jump to the parent folder.
-			for i := m.expCursor - 1; i >= 0; i-- {
-				if m.erows[i].depth < r.depth && m.erows[i].kind == eDir {
-					m.expCursor = i
-					return nil, true
-				}
-			}
-		}
-		return nil, true
+	case km.is(k, aFoldDir):
+		m.toggleDirFold()
+	case km.is(k, aFoldAll):
+		m.toggleAllFolds()
 	case km.is(k, aReviewed):
 		idx, _ := m.targetFiles()
 		m.toggleState(idx, session.Reviewed)
-	case km.is(k, aAttention):
+	case km.is(k, aWatch):
 		idx, _ := m.targetFiles()
-		m.toggleState(idx, session.Attention)
-	case km.is(k, aClearState):
-		idx, _ := m.targetFiles()
-		m.setStates(idx, session.Unreviewed)
+		m.toggleState(idx, session.Watch)
+	case km.is(k, aUndoReview):
+		m.undoReview()
 	case km.is(k, aFocus):
 		if m.expCursor < len(m.erows) {
 			r := m.erows[m.expCursor]
@@ -1353,7 +1703,8 @@ func (m *reviewModel) explorerKey(k string) (tea.Cmd, bool) {
 	case km.is(k, aCopyPath), km.is(k, aCopyPathLine):
 		_, label := m.targetFiles()
 		if label != "" {
-			m.copy(strings.TrimSuffix(label, "/"), strings.TrimSuffix(label, "/"))
+			rel := strings.TrimSuffix(label, "/")
+			m.copy(m.checkoutPath(rel, false), rel)
 		}
 	default:
 		return nil, false
@@ -1376,11 +1727,12 @@ func (m *reviewModel) viewLines() []string {
 	bh := m.bodyH()
 	var cols [][]string
 	if w := m.explorerW(); w > 0 {
-		title := "Files"
+		focused := m.focus == paneExplorer && !m.blurred
+		title := keyTitle("Explore", m.keys.key(aToggleExpl), focused)
 		if sc := m.sess.Scope(); sc.Kind != "pr" {
-			title = "Files · " + sc.Label()
+			title += keyTitle(" · "+sc.Label(), "", focused)
 		}
-		cols = append(cols, box(title, m.renderExplorer(w-2, bh-2), w, bh, m.focus == paneExplorer))
+		cols = append(cols, box(title, m.renderExplorer(w-2, bh-2), w, bh, focused))
 	}
 	if w := m.streamW(); w > 0 && (!m.maximized || m.focus == paneStream) {
 		var title string
@@ -1392,14 +1744,15 @@ func (m *reviewModel) viewLines() []string {
 			title = m.streamTitle()
 			lines = m.renderStream(w-2, bh-2)
 		}
-		cols = append(cols, box(title, lines, w, bh, m.focus == paneStream))
+		cols = append(cols, box(title, lines, w, bh, m.focus == paneStream && !m.blurred))
 	}
 	m.chatAreaH, m.chatRunVisible = 0, false
 	if w := m.agentW(); w > 0 {
 		m.chatBodyX = m.width - w + 1
 		m.chatBodyY = len(out) + 1
 		lines := m.renderAgentPanel(w-2, bh-2) // before the title: it decides where the spinner goes
-		cols = append(cols, box(m.agentTitle(), lines, w, bh, m.focus == paneAgent))
+		focused := m.focus == paneAgent && !m.blurred
+		cols = append(cols, box(m.agentTitle(focused), lines, w, bh, focused))
 	}
 	for i := 0; i < bh; i++ {
 		var b strings.Builder
@@ -1410,6 +1763,7 @@ func (m *reviewModel) viewLines() []string {
 		}
 		out = append(out, b.String())
 	}
+	out = m.placeToast(out)
 	out = append(out, m.renderHints(), m.renderStatus())
 	if m.overlay != nil {
 		ol := m.overlay.view(m, m.width, m.height)
@@ -1507,7 +1861,11 @@ func (m *reviewModel) renderHeader() []string {
 
 func (m *reviewModel) renderStatus() string {
 	s := m.sess
-	left := ""
+	// A clear marker of whether keys reach peak (useful in tmux splits).
+	left := sStatusHi.Render(" ● peak ")
+	if m.blurred {
+		left = sStatus.Render(" ○ peak ")
+	}
 	agentState := s.Agent + " idle"
 	if m.runningTurn() != nil {
 		// The spinner lives in the chat panel; only show it here when the
@@ -1545,14 +1903,74 @@ func (m *reviewModel) renderStatus() string {
 	return left + sStatus.Render(strings.Repeat(" ", gap)) + right
 }
 
-func (m *reviewModel) renderHints() string {
-	if m.toast != "" && time.Since(m.toastAt) < 5*time.Second {
-		st := sGreen
-		if m.toastErr {
-			st = sErr
+const toastFor = 5 * time.Second
+
+// placeToast writes the latest message into the panels' bottom border, just
+// above the key hints, so the hints stay visible and nothing moves.
+type noteKind int
+
+const (
+	noteOK     noteKind = iota // green ✓
+	noteErr                    // red ✗
+	notePrompt                 // yellow, waiting for you (esc again…)
+)
+
+// flashAgent shows a message about the agent or the comments in the right
+// panel's bottom border (or the general message line when it's hidden).
+func (m *reviewModel) flashAgent(s string)    { m.agentMsg(s, noteOK) }
+func (m *reviewModel) flashAgentErr(s string) { m.agentMsg(s, noteErr) }
+func (m *reviewModel) promptAgent(s string)   { m.agentMsg(s, notePrompt) }
+
+func (m *reviewModel) agentMsg(s string, k noteKind) {
+	if m.agentW() == 0 {
+		if k == noteErr {
+			m.flashErr(s)
+		} else {
+			m.flash(s)
 		}
-		return fit(" "+st.Render(m.toast), m.width)
+		return
 	}
+	m.agentNote, m.agentNoteAt, m.agentNoteKind, m.toastPending = s, time.Now(), k, true
+}
+
+func (m *reviewModel) placeToast(out []string) []string {
+	if len(out) == 0 {
+		return out
+	}
+	if m.toast != "" && time.Since(m.toastAt) <= toastFor {
+		mark, st := "✓ ", sGreen
+		if m.toastErr {
+			mark, st = "✗ ", sErr
+		}
+		text := " " + st.Render(mark+trunc(m.toast, max(m.width-8, 10))) + " "
+		out = placeOver(out, []string{text}, 2, len(out)-1)
+	}
+	// The Agent's own messages go in its panel, drawn last so they win.
+	if w := m.agentW(); w > 0 && m.agentNote != "" && time.Since(m.agentNoteAt) <= toastFor {
+		var text string
+		switch m.agentNoteKind {
+		case noteErr:
+			text = sErr.Render("✗ " + trunc(m.agentNote, max(w-8, 4)))
+		case notePrompt:
+			text = sYellow.Render(trunc(m.agentNote, max(w-6, 4)))
+		default:
+			text = sGreen.Render("✓ " + trunc(m.agentNote, max(w-8, 4)))
+		}
+		text = " " + text + " "
+		out = placeOver(out, []string{text}, m.width-w+2, len(out)-1)
+	}
+	return out
+}
+
+func (m *reviewModel) toastCmd() tea.Cmd {
+	if !m.toastPending {
+		return nil
+	}
+	m.toastPending = false
+	return tea.Tick(toastFor+50*time.Millisecond, func(time.Time) tea.Msg { return noticeDoneMsg{} })
+}
+
+func (m *reviewModel) renderHints() string {
 	km := m.keys
 	var h string
 	switch {
@@ -1562,20 +1980,22 @@ func (m *reviewModel) renderHints() string {
 		h = km.hints(km.pair(aDown, aUp), "folder", aSelect, "focus folder", km.pair(aScrollDown, aScrollUp), "scroll",
 			aToComment, "findings → comments", aStream, "files", aNextPane, "panel", aHelp, "help")
 	case m.focus == paneExplorer:
-		h = km.hints(km.pair(aDown, aUp), "move", aSelect, "show", aRight, "open", aFocus, "focus", aReviewed, "reviewed",
-			aAttention, "attention", aCopyPath, "copy path", aHideReviewed, "reviewed section", aFiltersOff, "filters on/off", aNextPane, "panel", aHelp, "help")
+		h = km.hints(km.pair(aDown, aUp), "move", aSelect, "open", aFoldDir, "fold", aFoldAll, "fold all",
+			aFocus, "focus", aReviewed, "reviewed", aWatch, "watch", aUndoReview, "undo", aCopyPath, "copy path", aHideReviewed, "reviewed section", aFiltersOff, "filters on/off", aNextPane, "panel", aHelp, "help")
 	case m.focus == paneStream:
 		if m.visual >= 0 {
 			h = km.hints(km.pair(aDown, aUp), "extend", aComment, "comment on range", aAsk, "ask about range", aWiden, "cancel")
+		} else if m.cursor < len(m.rows) && m.rows[m.cursor].kind == rComment {
+			h = km.hints(aExpand, "edit comment", aSelect, "open in Staged Comments", km.pair(aDown, aUp), "move", aNextPane, "panel", aHelp, "help")
 		} else {
-			h = km.hints(km.pair(aNextFile, aPrevFile), "file", km.pair(aNextHunk, aPrevHunk), "hunk", aReviewed, "reviewed", aFold, "fold",
+			h = km.hints(km.pair(aNextFile, aPrevFile), "file", km.pair(aNextHunk, aPrevHunk), "hunk", aReviewed, "reviewed", aWatch, "watch", aUndoReview, "undo", aFold, "fold",
 				aFocus, "focus", aAsk, "ask", aComment, "comment", aVisual, "select", aCopyPath, "copy path", aLayout, "layout", aNextPane, "panel", aHelp, "help")
 		}
 	case m.focus == paneAgent:
 		switch m.tab {
 		case tabChat:
 			if m.typing {
-				h = sKey.Render("enter") + sDim.Render(" send  ") + sKey.Render("esc") + sDim.Render(" stop typing")
+				h = sKey.Render("enter") + sDim.Render(" send  ") + sKey.Render("@") + sDim.Render(" file  ") + sKey.Render("↑↓") + sDim.Render(" earlier messages  ") + sKey.Render("esc") + sDim.Render(" stop typing")
 				break
 			}
 			pairs := []any{km.pair(aDown, aUp), "message", km.pair(aScrollDown, aScrollUp), "scroll", aChatInput, "type", aAsk, "ask with @ref"}
@@ -1586,10 +2006,10 @@ func (m *reviewModel) renderHints() string {
 			if t := m.selectedTurn(); t != nil && (t.Status == session.TError || t.Status == session.TCancelled) {
 				pairs = append(pairs, aRetry, "retry")
 			}
-			if m.run != nil {
-				pairs = append(pairs, aCancel, "cancel")
+			if m.runningTurn() != nil {
+				pairs = append(pairs, aWiden, "×2 stop agent")
 			}
-			pairs = append(pairs, aWiden, "back", aHelp, "help")
+			pairs = append(pairs, aHelp, "help")
 			h = km.hints(pairs...)
 		case tabComments:
 			pairs := []any{km.pair(aDown, aUp), "comment", aSelect, "show in diff", aApprove, "approve", aEdit, "edit", aRewrite, "rewrite"}

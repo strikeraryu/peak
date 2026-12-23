@@ -97,6 +97,54 @@ func (f *File) HasLine(side string, n int) bool {
 	return false
 }
 
+// LineText returns the text of line n on a side ("LEFT" old, else new).
+func (f *File) LineText(side string, n int) (string, bool) {
+	for _, hk := range f.Hunks {
+		for _, l := range hk.Lines {
+			if side == "LEFT" && l.OldNo == n && l.Kind != Add {
+				return l.Text, true
+			}
+			if side != "LEFT" && l.NewNo == n && l.Kind != Del {
+				return l.Text, true
+			}
+		}
+	}
+	return "", false
+}
+
+// FindLine finds the line on a side with exactly this text, closest to
+// near. Used to keep comments on the same code when line numbers shift.
+func (f *File) FindLine(side, text string, near int) (int, bool) {
+	best, found := 0, false
+	for _, hk := range f.Hunks {
+		for _, l := range hk.Lines {
+			n := l.NewNo
+			if side == "LEFT" {
+				if l.Kind == Add {
+					continue
+				}
+				n = l.OldNo
+			} else if l.Kind == Del {
+				continue
+			}
+			if l.Text != text {
+				continue
+			}
+			if !found || abs(n-near) < abs(best-near) {
+				best, found = n, true
+			}
+		}
+	}
+	return best, found
+}
+
+func abs(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
+}
+
 // Parse parses the output of `git diff` / `gh pr diff`.
 func Parse(text string) ([]*File, error) {
 	var files []*File

@@ -134,7 +134,7 @@ func Run(ctx context.Context, req Request, onEvent func(Event)) (Result, error) 
 	cmd := exec.CommandContext(ctx, binary(req.Agent), args...)
 	cmd.Dir = req.Dir
 	cmd.Stdin = strings.NewReader(req.Prompt)
-	cmd.Env = append(os.Environ(), "NO_COLOR=1")
+	cmd.Env = agentEnv(os.Environ())
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return Result{}, err
@@ -379,4 +379,35 @@ func readCodex(r io.Reader, onEvent func(Event)) (Result, error) {
 		onEvent(Event{Reset: true, Delta: lastMsg})
 	}
 	return Result{Text: lastMsg, SessionID: sessionID}, nil
+}
+
+// agentEnv is peak's environment for the agent, minus what would tie it to
+// something else: an editor (Claude Code would tell the agent which file is
+// open there, usually the working tree's version, not the PR's) or a Claude
+// Code session peak itself was started from.
+func agentEnv(env []string) []string {
+	drop := map[string]bool{
+		"CLAUDE_CODE_SSE_PORT":   true, // editor integration
+		"ENABLE_IDE_INTEGRATION": true,
+		"CLAUDECODE":             true, // parent Claude Code session
+		"CLAUDE_CODE_ENTRYPOINT": true,
+		"CLAUDE_CODE_SESSION_ID": true,
+		"CLAUDE_PID":             true,
+	}
+	prefixes := []string{"CLAUDE_CODE_MESSAGING_", "CLAUDE_CODE_CHILD_", "CLAUDE_CODE_SESSION_"}
+	out := make([]string, 0, len(env)+2)
+next:
+	for _, kv := range env {
+		k, _, _ := strings.Cut(kv, "=")
+		if drop[k] || k == "CLAUDE_CODE_AUTO_CONNECT_IDE" || k == "NO_COLOR" {
+			continue
+		}
+		for _, p := range prefixes {
+			if strings.HasPrefix(k, p) {
+				continue next
+			}
+		}
+		out = append(out, kv)
+	}
+	return append(out, "NO_COLOR=1", "CLAUDE_CODE_AUTO_CONNECT_IDE=false")
 }

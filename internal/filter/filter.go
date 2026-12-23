@@ -38,16 +38,6 @@ var Presets = []Preset{
 	{"vendored", "Vendored", []string{"**/vendor/**", "**/node_modules/**", "**/third_party/**", "**/third-party/**"}},
 }
 
-// PresetByName returns the preset with the given name.
-func PresetByName(name string) (Preset, bool) {
-	for _, p := range Presets {
-		if p.Name == name {
-			return p, true
-		}
-	}
-	return Preset{}, false
-}
-
 // Match reports whether a path matches a glob. Patterns without a slash match
 // the base name anywhere, like .gitignore.
 func Match(glob, p string) bool {

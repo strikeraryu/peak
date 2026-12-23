@@ -11,11 +11,11 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 
-	"peak/internal/agent"
-	"peak/internal/config"
-	"peak/internal/diff"
-	"peak/internal/gh"
-	"peak/internal/session"
+	"github.com/strikeraryu/peak/internal/agent"
+	"github.com/strikeraryu/peak/internal/config"
+	"github.com/strikeraryu/peak/internal/diff"
+	"github.com/strikeraryu/peak/internal/gh"
+	"github.com/strikeraryu/peak/internal/session"
 )
 
 type pickerMode int
@@ -113,7 +113,7 @@ func (p *pickerModel) reload() {
 	if p.repoRoot == "" {
 		return
 	}
-	ss, err := session.List(p.repoRoot)
+	ss, err := session.List(p.repoName, p.repoRoot)
 	if err != nil {
 		p.err = err.Error()
 	}
@@ -222,8 +222,8 @@ func (p *pickerModel) create() tea.Cmd {
 			return sessionErrMsg{err}
 		}
 		id := fmt.Sprintf("%s-pr-%d", strings.ReplaceAll(ref.Repo(), "/", "-"), ref.Number)
-		if session.Exists(root, id) {
-			s, err := session.Load(filepath.Join(session.Root(root), id))
+		if session.Exists(id) {
+			s, err := session.Load(filepath.Join(session.Root(), id))
 			if err == nil {
 				return openSession(s, false, "resumed your existing session for this PR")
 			}
@@ -265,7 +265,6 @@ func (p *pickerModel) create() tea.Cmd {
 		if err := s.Save(); err != nil {
 			return sessionErrMsg{err}
 		}
-		_ = gh.GitExclude(root, session.Dir+"/")
 		warn := ""
 		if repoName != "" && !strings.EqualFold(repoName, ref.Repo()) {
 			warn = fmt.Sprintf("this checkout is %s but the PR is in %s · the agent's repo context may not match", repoName, ref.Repo())
@@ -314,7 +313,7 @@ func (p *pickerModel) key(msg tea.KeyMsg) tea.Cmd {
 		return nil
 	case pmConfirmDelete:
 		if k == "y" && p.sel < len(p.sessions) {
-			if err := session.Delete(p.sessions[p.sel]); err != nil {
+			if err := deleteSession(p.sessions[p.sel]); err != nil {
 				p.err = err.Error()
 			}
 			p.reload()

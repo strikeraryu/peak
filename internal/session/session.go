@@ -13,14 +13,26 @@ import (
 	"time"
 )
 
-// Dir is the folder created in the repo root.
+// Dir is the name of peak's folder: ~/.peak (and, before, <repo>/.peak).
 const Dir = ".peak"
+
+// Home is where peak keeps everything: ~/.peak, or $PEAK_HOME.
+func Home() string {
+	if h := os.Getenv("PEAK_HOME"); h != "" {
+		return h
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, Dir)
+}
+
+// Root is the folder holding every review session: ~/.peak/sessions.
+func Root() string { return filepath.Join(Home(), "sessions") }
 
 // File review states.
 const (
 	Unreviewed = "unreviewed"
 	Reviewed   = "reviewed"
-	Attention  = "attention"
+	Watch      = "watch" // looked at, expected to change (waiting on the author)
 )
 
 // FileState is the reviewer's state for one file.
@@ -173,6 +185,10 @@ type Chat struct {
 	// every message continues the same conversation.
 	SessionID string  `json:"session_id"`
 	Turns     []*Turn `json:"turns"`
+	// After a refresh: the head commit the agent last saw and the files
+	// that changed since. They go with the next message, then are cleared.
+	KnownHead  string   `json:"known_head,omitempty"`
+	StalePaths []string `json:"stale_paths,omitempty"`
 }
 
 // Session is one PR review.
@@ -196,13 +212,17 @@ type Session struct {
 	CreatedAt    time.Time `json:"created_at"`
 	LastOpened   time.Time `json:"last_opened"`
 
-	Files        map[string]*FileState `json:"files"`
-	Filters      Filters               `json:"filters"`
-	Scopes       []Scope               `json:"scopes"` // focus stack, last is current
-	Layout       string                `json:"layout"` // "", "split", "unified"
-	Folded       map[string]bool       `json:"folded"` // explicit per-file fold overrides
-	HideReviewed bool                  `json:"hide_reviewed"`
-	CursorFile   string                `json:"cursor_file"`
+	Files map[string]*FileState `json:"files"`
+	// Updated lists files that were in Watch or Reviewed and changed in a
+	// new push: they're back in To review, tagged until marked again.
+	Updated      map[string]bool `json:"updated,omitempty"`
+	Filters      Filters         `json:"filters"`
+	Scopes       []Scope         `json:"scopes"` // focus stack, last is current
+	Layout       string          `json:"layout"` // "", "split", "unified"
+	Folded       map[string]bool `json:"folded"` // explicit per-file fold overrides
+	HideReviewed bool            `json:"hide_reviewed"`
+	CursorFile   string          `json:"cursor_file"`
+	UI           UI              `json:"ui"`
 
 	Comments []*Comment `json:"comments"`
 	Chat     Chat       `json:"chat"`
@@ -233,7 +253,7 @@ func (s *Session) NewID(prefix string) string {
 
 // State returns the review state for a path.
 func (s *Session) State(path string) string {
-	if fs, ok := s.Files[path]; ok && fs.State != "" {
+	if fs, ok := s.Files[path]; ok && (fs.State == Reviewed || fs.State == Watch) {
 		return fs.State
 	}
 	return Unreviewed
@@ -241,6 +261,9 @@ func (s *Session) State(path string) string {
 
 // SetState sets a file's review state.
 func (s *Session) SetState(path, state, hash string) {
+	if state != Unreviewed {
+		delete(s.Updated, path)
+	}
 	if s.Files == nil {
 		s.Files = map[string]*FileState{}
 	}
@@ -298,6 +321,25 @@ func (s *Session) Path() string { return s.dir }
 // DiffPath is where the cached PR diff lives.
 func (s *Session) DiffPath() string { return filepath.Join(s.dir, "pr.diff") }
 
+// UI is how you left the screen: which panels were open, which tab, where
+// the focus was, and the folders folded in Explore.
+type UI struct {
+	Saved     bool     `json:"saved,omitempty"` // false: never stored, use defaults
+	Explorer  bool     `json:"explorer"`
+	Agent     bool     `json:"agent"`
+	Tab       string   `json:"tab,omitempty"`   // "agent" or "comments"
+	Focus     string   `json:"focus,omitempty"` // "explore", "diff" or "agent"
+	View      string   `json:"view,omitempty"`  // "summary" or "diff"
+	Maximized bool     `json:"maximized,omitempty"`
+	Collapsed []string `json:"collapsed,omitempty"` // folded folders in Explore
+}
+
+// HeadDir is peak's own checkout of the PR branch, where the agent runs.
+func (s *Session) HeadDir() string { return filepath.Join(s.dir, "head") }
+
+// BaseDir is peak's own checkout of the branch the PR targets.
+func (s *Session) BaseDir() string { return filepath.Join(s.dir, "base") }
+
 // Save writes the session atomically.
 func (s *Session) Save() error {
 	s.mu.Lock()
@@ -336,23 +378,6 @@ func (s *Session) LoadDiff() (string, error) {
 	return string(b), err
 }
 
-// Root returns <repo>/.peak/sessions.
-func Root(repoPath string) string {
-	migrateOldDir(repoPath)
-	return filepath.Join(repoPath, Dir, "sessions")
-}
-
-// migrateOldDir moves sessions from the tool's old name (.prr) to .peak.
-func migrateOldDir(repoPath string) {
-	old, cur := filepath.Join(repoPath, ".prr"), filepath.Join(repoPath, Dir)
-	if _, err := os.Stat(cur); err == nil {
-		return
-	}
-	if fi, err := os.Stat(old); err == nil && fi.IsDir() {
-		_ = os.Rename(old, cur)
-	}
-}
-
 // New creates a session in the repo.
 func New(repoPath, repo string, number int) *Session {
 	id := fmt.Sprintf("%s-%s-%d", strings.ReplaceAll(repo, "/", "-"), "pr", number)
@@ -363,13 +388,13 @@ func New(repoPath, repo string, number int) *Session {
 		Files:   map[string]*FileState{},
 		Folded:  map[string]bool{},
 		Filters: Filters{Presets: map[string]bool{}},
-		dir:     filepath.Join(Root(repoPath), id),
+		dir:     filepath.Join(Root(), id),
 	}
 }
 
 // Exists reports whether a session with this id already exists.
-func Exists(repoPath, id string) bool {
-	_, err := os.Stat(filepath.Join(Root(repoPath), id, "session.json"))
+func Exists(id string) bool {
+	_, err := os.Stat(filepath.Join(Root(), id, "session.json"))
 	return err == nil
 }
 
@@ -417,9 +442,10 @@ func Load(dir string) (*Session, error) {
 	return s, nil
 }
 
-// List returns sessions in the repo, most recently opened first.
-func List(repoPath string) ([]*Session, error) {
-	root := Root(repoPath)
+// List returns the sessions for a repo (by its GitHub name, or failing
+// that its local path), most recently opened first.
+func List(repo, repoPath string) ([]*Session, error) {
+	root := Root()
 	entries, err := os.ReadDir(root)
 	if os.IsNotExist(err) {
 		return nil, nil
@@ -436,6 +462,9 @@ func List(repoPath string) ([]*Session, error) {
 		if err != nil {
 			continue
 		}
+		if !(repo != "" && strings.EqualFold(s.Repo, repo)) && s.RepoPath != repoPath {
+			continue
+		}
 		out = append(out, s)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].LastOpened.After(out[j].LastOpened) })
@@ -444,7 +473,7 @@ func List(repoPath string) ([]*Session, error) {
 
 // Delete removes a session from disk.
 func Delete(s *Session) error {
-	if s.dir == "" || !strings.Contains(s.dir, filepath.Join(Dir, "sessions")) {
+	if s.dir == "" || filepath.Dir(s.dir) != Root() {
 		return fmt.Errorf("refusing to delete %q", s.dir)
 	}
 	return os.RemoveAll(s.dir)

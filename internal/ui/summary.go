@@ -6,7 +6,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"peak/internal/session"
+	"github.com/strikeraryu/peak/internal/session"
 )
 
 type folderRow struct {

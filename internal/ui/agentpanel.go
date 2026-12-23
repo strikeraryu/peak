@@ -9,7 +9,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/glamour"
 
-	"peak/internal/session"
+	"github.com/strikeraryu/peak/internal/session"
 )
 
 // mdRenderer renders markdown with glamour and caches results.
@@ -238,8 +238,8 @@ func (m *reviewModel) commentsKey(k string) (tea.Cmd, bool) {
 		c := m.selectedComment()
 		n := len(m.orderedComments())
 		switch {
-		// Moving: return before the "keep the same comment selected" step
-		// below, which is for actions that regroup the list.
+		// Moving: return before the selection step below, which is for
+		// actions that regroup the list.
 		case km.is(k, aDown):
 			m.commentSel = clamp(m.commentSel+1, 0, n-1)
 			m.detailScroll = 0
@@ -262,6 +262,9 @@ func (m *reviewModel) commentsKey(k string) (tea.Cmd, bool) {
 			return nil, true
 		case c == nil:
 			return nil, false
+		}
+		before, status, rewrite := m.orderedComments(), c.Status, c.Proposed != ""
+		switch {
 		case km.is(k, aSelect):
 			m.gotoLine(c.Path, c.Side, c.Line)
 		case k == "y" || km.is(k, aApprove):
@@ -270,44 +273,30 @@ func (m *reviewModel) commentsKey(k string) (tea.Cmd, bool) {
 			if c.Proposed != "" {
 				c.Proposed = ""
 				m.afterCommentsChanged()
-				m.flash("rewrite rejected")
+				m.flashAgent("rewrite rejected")
 			}
 		case k == "e" || km.is(k, aEdit):
-			if c.Status == session.CPosted {
-				m.flashErr("already posted · edit it on GitHub")
-				break
-			}
-			id := c.ID
-			m.overlay = newEditOverlay(fmt.Sprintf("Edit comment · %s:%d", c.Path, c.Line), c.Body, func(m *reviewModel, body string) {
-				if cc := m.sess.Comment(id); cc != nil && strings.TrimSpace(body) != "" {
-					cc.Body = strings.TrimSpace(body)
-					if cc.Status == session.CSuggested || cc.Status == session.CApproved {
-						cc.Status = session.CEdited
-					}
-					cc.UpdatedAt = time.Now()
-					m.afterCommentsChanged()
-				}
-			})
+			m.editComment(c)
 		case k == "R" || km.is(k, aRewrite):
 			if c.Status == session.CPosted {
-				m.flashErr("already posted")
+				m.flashAgentErr("already posted")
 				break
 			}
 			id := c.ID
 			m.overlay = newInputOverlay("Rewrite comment", "How should the agent change it?", rewritePresets, func(m *reviewModel, s string) {
 				if cc := m.sess.Comment(id); cc != nil {
 					m.rewriteComment(cc, s)
-					m.flash("agent is rewriting the comment…")
+					m.flashAgent("agent is rewriting the comment…")
 				}
 			})
 		case k == "d" || km.is(k, aDismiss):
 			if c.Status == session.CPosted || c.Status == session.CPosting {
-				m.flashErr("already posted")
+				m.flashAgentErr("already posted")
 				break
 			}
 			c.Status = session.CDismissed
 			m.afterCommentsChanged()
-			m.flash("dismissed · u to restore")
+			m.flashAgent("dismissed · u to restore")
 		case k == "u" || km.is(k, aRestore):
 			if c.Status == session.CDismissed {
 				c.Status = session.CSuggested
@@ -315,7 +304,7 @@ func (m *reviewModel) commentsKey(k string) (tea.Cmd, bool) {
 					c.Status = session.CEdited
 				}
 				m.afterCommentsChanged()
-				m.flash("restored")
+				m.flashAgent("restored")
 			}
 		case k == "L" || km.is(k, aRelocate):
 			m.relocateComment(c)
@@ -324,8 +313,12 @@ func (m *reviewModel) commentsKey(k string) (tea.Cmd, bool) {
 		default:
 			return nil, false
 		}
-		// Keep the selection on the same comment after regrouping.
-		if c != nil {
+		// A comment that changed status (approved, dismissed, restored)
+		// moves to another group: go on to the comment that came after it,
+		// like working through an inbox. Otherwise stay on the same one.
+		if c.Status != status && !rewrite {
+			m.selectNextAfter(before, c.ID, status)
+		} else {
 			m.selectCommentKeep(c.ID)
 		}
 		return nil, true
@@ -335,6 +328,41 @@ func (m *reviewModel) commentsKey(k string) (tea.Cmd, bool) {
 }
 
 var rewritePresets = []string{"make it softer", "make it shorter", "ask a question instead", "be more specific and suggest a fix"}
+
+// selectNextAfter picks what to look at once a comment leaves its group
+// (approved, dismissed, restored): the next comment in the group it left,
+// else the one before it there, else the first comment still waiting
+// (suggested or edited) other than this one, else the comment itself.
+func (m *reviewModel) selectNextAfter(before []*session.Comment, id, status string) {
+	m.detailScroll = 0
+	pos := -1
+	for i, c := range before {
+		if c.ID == id {
+			pos = i
+		}
+	}
+	if pos >= 0 {
+		for i := pos + 1; i < len(before); i++ {
+			if before[i].Status == status {
+				m.selectCommentKeep(before[i].ID)
+				return
+			}
+		}
+		for i := pos - 1; i >= 0; i-- {
+			if before[i].Status == status {
+				m.selectCommentKeep(before[i].ID)
+				return
+			}
+		}
+	}
+	for _, c := range m.orderedComments() {
+		if c.ID != id && (c.Status == session.CSuggested || c.Status == session.CEdited) {
+			m.selectCommentKeep(c.ID)
+			return
+		}
+	}
+	m.selectCommentKeep(id)
+}
 
 func (m *reviewModel) selectCommentKeep(id string) {
 	for i, c := range m.orderedComments() {
@@ -352,28 +380,28 @@ func (m *reviewModel) approveComment(c *session.Comment) {
 		c.Status = session.CEdited
 		c.UpdatedAt = time.Now()
 		m.afterCommentsChanged()
-		m.flash("rewrite accepted · y again to approve")
+		m.flashAgent("rewrite accepted · y again to approve")
 	case c.Status == session.CPosted || c.Status == session.CPosting:
-		m.flash("already posted")
+		m.flashAgent("already posted")
 	case c.Status == session.CApproved:
 		c.Status = session.CEdited
 		if c.Body == c.Original {
 			c.Status = session.CSuggested
 		}
 		m.afterCommentsChanged()
-		m.flash("unapproved")
+		m.flashAgent("unapproved")
 	case c.Status == session.CDismissed:
-		m.flashErr("restore it first (u)")
+		m.flashAgentErr("restore it first (u)")
 	default:
 		c.Status = session.CApproved
 		m.afterCommentsChanged()
-		m.flash(fmt.Sprintf("approved · queued for the review · %s to submit", m.keys.key(aSubmit)))
+		m.flashAgent(fmt.Sprintf("approved · %s posts the review", m.keys.key(aSubmit)))
 	}
 }
 
 func (m *reviewModel) relocateComment(c *session.Comment) {
 	if c.Status == session.CPosted {
-		m.flashErr("already posted")
+		m.flashAgentErr("already posted")
 		return
 	}
 	if m.cursor >= len(m.rows) {
@@ -382,12 +410,31 @@ func (m *reviewModel) relocateComment(c *session.Comment) {
 	r := m.rows[m.cursor]
 	side, line, ok := m.target(r)
 	if !ok || r.file < 0 {
-		m.flashErr("put the diff cursor on a changed or context line first, then press L here")
+		m.flashAgentErr("put the diff cursor on a line first")
 		return
 	}
 	c.Path = m.files[r.file].Path()
 	c.Side, c.Line, c.StartLine = side, line, 0
 	c.Error = ""
 	m.afterCommentsChanged()
-	m.flash(fmt.Sprintf("moved to %s:%d", c.Path, c.Line))
+	m.flashAgent(fmt.Sprintf("moved to %s:%d", c.Path, c.Line))
+}
+
+// editComment opens the comment box on an existing comment.
+func (m *reviewModel) editComment(c *session.Comment) {
+	if c.Status == session.CPosted {
+		m.flashAgentErr("already posted · edit it on GitHub")
+		return
+	}
+	id := c.ID
+	m.overlay = newEditOverlay(fmt.Sprintf("Edit comment · %s:%d", c.Path, c.Line), c.Body, func(m *reviewModel, body string) {
+		if cc := m.sess.Comment(id); cc != nil && strings.TrimSpace(body) != "" {
+			cc.Body = strings.TrimSpace(body)
+			if cc.Status == session.CSuggested || cc.Status == session.CApproved {
+				cc.Status = session.CEdited
+			}
+			cc.UpdatedAt = time.Now()
+			m.afterCommentsChanged()
+		}
+	})
 }

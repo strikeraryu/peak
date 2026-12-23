@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"peak/internal/session"
+	"github.com/strikeraryu/peak/internal/session"
 )
 
 type expKind int
@@ -24,7 +24,23 @@ type erow struct {
 	text  string
 }
 
-func collapseKey(sec int, p string) string { return fmt.Sprintf("%d:%s", sec, p) }
+func collapseKey(sec int, p string) string { return sectionKeys[sec] + ":" + p }
+
+// sectionKeys name sections in saved fold keys, so adding a section never
+// shifts folds saved by an older peak.
+var sectionKeys = []string{"review", "watch", "reviewed", "hidden"}
+
+// oldFoldKey turns a fold key saved before sections had names ("1:path",
+// when 1 was REVIEWED) into its named form.
+func oldFoldKey(k string) string {
+	old := map[string]int{"0": secToReview, "1": secReviewed, "2": secHidden}
+	if i := strings.IndexByte(k, ':'); i > 0 {
+		if sec, ok := old[k[:i]]; ok {
+			return collapseKey(sec, k[i+1:])
+		}
+	}
+	return k
+}
 
 // buildExplorer rebuilds the explorer rows.
 func (m *reviewModel) buildExplorer() {
@@ -38,13 +54,16 @@ func (m *reviewModel) buildExplorer() {
 		}
 	}
 	var rows []erow
-	for s := 0; s < 3; s++ {
+	for s := 0; s < numSections; s++ {
 		t := m.data.trees[s]
 		n := len(m.data.sections[s])
 		if s == secHidden && n == 0 {
 			continue
 		}
 		if s == secReviewed && n == 0 && len(m.data.sections[secToReview]) == 0 {
+			continue
+		}
+		if s == secWatch && n == 0 {
 			continue
 		}
 		rows = append(rows, erow{kind: eSection, sec: s})
@@ -194,15 +213,18 @@ func (m *reviewModel) renderERow(i, w, curFile int) string {
 		indent := strings.Repeat("  ", r.depth)
 		st := m.sess.State(f.Path())
 		mark := sDim.Render("○")
+		cm := ""
 		switch st {
 		case session.Reviewed:
 			mark = sGreen.Render("✓")
-		case session.Attention:
-			mark = sYellow.Render("!")
+		case session.Watch:
+			mark = sYellow.Render("◉")
 		}
-		cm := ""
+		if m.sess.Updated[f.Path()] {
+			cm = sYellow.Render("↻ ") + cm
+		}
 		if n := m.sess.CommentCount(f.Path()); n > 0 {
-			cm = sAccent2.Render(fmt.Sprintf("✎%d ", n))
+			cm += sAccent2.Render(fmt.Sprintf("✎%d ", n))
 		}
 		counts := sGreen.Render(fmt.Sprintf("+%d", f.Additions)) + " " + sRed.Render(fmt.Sprintf("−%d", f.Deletions))
 		right := cm + counts
@@ -229,6 +251,89 @@ func sortStrings(s []string) {
 	for i := 1; i < len(s); i++ {
 		for j := i; j > 0 && s[j] < s[j-1]; j-- {
 			s[j], s[j-1] = s[j-1], s[j]
+		}
+	}
+}
+
+// toggleDirFold folds or unfolds the folder under the cursor; on a file it
+// folds the folder holding it and moves there.
+func (m *reviewModel) toggleDirFold() {
+	if m.expCursor < 0 || m.expCursor >= len(m.erows) {
+		return
+	}
+	r := m.erows[m.expCursor]
+	switch r.kind {
+	case eDir:
+		key := collapseKey(r.sec, r.node.path)
+		m.collapsed[key] = !m.collapsed[key]
+		m.buildExplorer()
+	case eFile:
+		for i := m.expCursor - 1; i >= 0; i-- {
+			if p := m.erows[i]; p.kind == eDir && p.depth < r.depth {
+				m.collapsed[collapseKey(p.sec, p.node.path)] = true
+				m.expCursor = i
+				m.buildExplorer()
+				return
+			}
+		}
+	}
+}
+
+// toggleAllFolds folds every folder, or unfolds them all if they're all
+// folded already.
+func (m *reviewModel) toggleAllFolds() {
+	allFolded := true
+	for _, r := range m.erows {
+		if r.kind == eDir && !m.collapsed[collapseKey(r.sec, r.node.path)] {
+			allFolded = false
+			break
+		}
+	}
+	m.foldAllDirs(!allFolded)
+}
+
+// foldAllDirs folds (or unfolds) every folder in Explore, in every section.
+// The cursor stays on the same file, or on the folder now holding it.
+func (m *reviewModel) foldAllDirs(fold bool) {
+	sec, path := -1, ""
+	if m.expCursor >= 0 && m.expCursor < len(m.erows) {
+		if r := m.erows[m.expCursor]; r.node != nil {
+			sec, path = r.sec, r.node.path
+		}
+	}
+	for s := 0; s < numSections; s++ {
+		var walk func(nd *treeNode)
+		walk = func(nd *treeNode) {
+			for _, c := range nd.children {
+				if c.isDir {
+					if fold {
+						m.collapsed[collapseKey(s, c.path)] = true
+					} else {
+						delete(m.collapsed, collapseKey(s, c.path))
+					}
+					walk(c)
+				}
+			}
+		}
+		if t := m.data.trees[s]; t != nil {
+			walk(t)
+		}
+	}
+	m.buildExplorer()
+	if path == "" {
+		return
+	}
+	// Same row if it's still there, else the outermost folder holding it.
+	for i, r := range m.erows {
+		if r.node != nil && r.sec == sec && r.node.path == path {
+			m.expCursor = i
+			return
+		}
+	}
+	for i, r := range m.erows {
+		if r.kind == eDir && r.sec == sec && strings.HasPrefix(path, r.node.path+"/") {
+			m.expCursor = i
+			return
 		}
 	}
 }

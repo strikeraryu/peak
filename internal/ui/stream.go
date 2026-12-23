@@ -6,8 +6,8 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 
-	"peak/internal/diff"
-	"peak/internal/session"
+	"github.com/strikeraryu/peak/internal/diff"
+	"github.com/strikeraryu/peak/internal/session"
 )
 
 type rowKey struct {
@@ -137,7 +137,7 @@ func (m *reviewModel) folded(fi int) bool {
 		return v
 	}
 	switch m.sectionOf(fi) {
-	case secReviewed:
+	case secReviewed, secWatch:
 		return m.cfg.FoldReviewed
 	case secHidden:
 		return true
@@ -169,10 +169,10 @@ func (m *reviewModel) buildRows() {
 		}
 	}
 	var rows []srow
-	for s := 0; s < 3; s++ {
+	for s := 0; s < numSections; s++ {
 		idx := m.data.sections[s]
 		if s == secToReview || len(idx) > 0 || (s == secReviewed && m.data.stats.reviewed.files > 0) {
-			if s != secToReview || len(m.data.sections[secReviewed]) > 0 || len(m.data.sections[secHidden]) > 0 {
+			if s != secToReview || len(m.data.sections[secWatch]) > 0 || len(m.data.sections[secReviewed]) > 0 || len(m.data.sections[secHidden]) > 0 {
 				rows = append(rows, srow{kind: rSection, sec: s, file: -1})
 			}
 		}
@@ -483,6 +483,8 @@ func (m *reviewModel) renderSection(sec int, w int) string {
 	switch sec {
 	case secToReview:
 		st = m.data.stats.toReview
+	case secWatch:
+		st = m.data.stats.watch
 	case secReviewed:
 		st = m.data.stats.reviewed
 	case secHidden:
@@ -548,10 +550,13 @@ func (m *reviewModel) renderFileHeader(fi, w int, cur bool) string {
 	switch state {
 	case session.Reviewed:
 		tags = append(tags, sGreen.Background(bg).Render(label("✓ reviewed", "✓")))
-	case session.Attention:
-		tags = append(tags, sYellow.Background(bg).Render(label("! needs attention", "!")))
+	case session.Watch:
+		tags = append(tags, sYellow.Background(bg).Render(label("◉ watch", "◉")))
 	default:
 		tags = append(tags, sDim.Background(bg).Render(label("○ unreviewed", "○")))
+	}
+	if m.sess.Updated[f.Path()] {
+		tags = append(tags, sYellow.Background(bg).Render(label("↻ updated", "↻")))
 	}
 	if n := m.sess.CommentCount(f.Path()); n > 0 {
 		tags = append(tags, sAccent2.Background(bg).Render(fmt.Sprintf("✎ %d", n)))
