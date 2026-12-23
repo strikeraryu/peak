@@ -280,7 +280,18 @@ func (m *reviewModel) panes() []pane {
 	return ps
 }
 
-func (m *reviewModel) movePane(d int) {
+func (m *reviewModel) panelShown(p pane) bool {
+	for _, x := range m.panes() {
+		if x == p {
+			return true
+		}
+	}
+	return false
+}
+
+// movePane moves focus to the next panel; tab wraps around, h/l stop at the
+// edges.
+func (m *reviewModel) movePane(d int, wrap bool) {
 	ps := m.panes()
 	cur := 0
 	for i, p := range ps {
@@ -288,7 +299,11 @@ func (m *reviewModel) movePane(d int) {
 			cur = i
 		}
 	}
-	m.focus = ps[(cur+d+len(ps))%len(ps)]
+	next := cur + d
+	if wrap {
+		next = (next + len(ps)) % len(ps)
+	}
+	m.focus = ps[clamp(next, 0, len(ps)-1)]
 	if m.maximized {
 		m.buildRows()
 	}
@@ -502,8 +517,16 @@ func (m *reviewModel) gotoFile(fi int, focusStream bool) {
 	m.syncExplorer()
 }
 
-// gotoLine moves the stream cursor to a file line (used by comments).
+// gotoLine moves the stream cursor to a file line (used by comments and
+// chat refs). Focus stays where it was, so you can keep going through the
+// list and watch the diff follow.
 func (m *reviewModel) gotoLine(path, side string, line int) {
+	keep := m.focus
+	defer func() {
+		if m.panelShown(keep) {
+			m.focus = keep
+		}
+	}()
 	fi := m.fileIndex(path)
 	if fi < 0 {
 		m.flashErr(path + " is not in this PR")
@@ -878,6 +901,17 @@ func (m *reviewModel) handleMouse(msg tea.MouseMsg) tea.Cmd {
 			}
 		case inAgent:
 			m.focus = paneAgent
+			if row == -1 { // the panel's top border holds the tab titles
+				rel := x - (m.width - m.agentW()) - 3
+				chatW := width(strings.SplitN(m.agentTitle(), " Comments", 2)[0])
+				if rel <= chatW {
+					m.tab = tabChat
+				} else {
+					m.tab = tabComments
+				}
+				m.detailScroll = 0
+				m.buildRows()
+			}
 		default:
 			m.focus = paneStream
 			if m.view == viewStream {
@@ -925,6 +959,11 @@ func (m *reviewModel) handleKey(msg tea.KeyMsg) tea.Cmd {
 	if m.focus == paneAgent {
 		if cmd, ok := m.agentKey(k); ok {
 			return cmd
+		}
+		// esc leaves the panel (after un-maximizing).
+		if m.keys.is(k, aWiden) && !m.maximized {
+			m.focus = paneStream
+			return nil
 		}
 	}
 	return m.globalKey(k)
@@ -981,6 +1020,15 @@ func (m *reviewModel) globalKey(k string) tea.Cmd {
 		m.save()
 	case km.is(k, aFilters):
 		m.overlay = newFilterOverlay(m)
+	case km.is(k, aFiltersOff):
+		m.sess.Filters.Off = !m.sess.Filters.Off
+		m.invalidate()
+		m.save()
+		if m.sess.Filters.Off {
+			m.flash("filters off · every file is shown · " + m.keys.key(aFiltersOff) + " turns them back on")
+		} else {
+			m.flash(fmt.Sprintf("filters on · %d hidden", m.data.stats.all.files-m.data.stats.filtered.files))
+		}
 	case km.is(k, aToggleExpl):
 		m.showExplorer = !m.showExplorer
 		if !m.showExplorer && m.focus == paneExplorer {
@@ -989,16 +1037,12 @@ func (m *reviewModel) globalKey(k string) tea.Cmd {
 		m.maximized = false
 		m.buildRows()
 	case km.is(k, aToggleAgent):
-		switch {
-		case !m.showAgent:
-			m.showAgent, m.tab = true, tabChat
-		case m.tab != tabChat:
-			m.tab = tabChat
-		default:
+		// Open the chat and focus it; if you're already in it, hide the panel.
+		if m.showAgent && m.tab == tabChat && m.focus == paneAgent {
 			m.showAgent = false
-			if m.focus == paneAgent {
-				m.focus = paneStream
-			}
+			m.focus = paneStream
+		} else {
+			m.showAgent, m.tab, m.focus = true, tabChat, paneAgent
 		}
 		m.maximized = false
 		m.buildRows()
@@ -1007,10 +1051,14 @@ func (m *reviewModel) globalKey(k string) tea.Cmd {
 	case km.is(k, aMaximize):
 		m.maximized = !m.maximized
 		m.buildRows()
-	case km.is(k, aNextPane), km.is(k, aRight):
-		m.movePane(1)
-	case km.is(k, aPrevPane), km.is(k, aLeft):
-		m.movePane(-1)
+	case km.is(k, aNextPane):
+		m.movePane(1, true)
+	case km.is(k, aPrevPane):
+		m.movePane(-1, true)
+	case km.is(k, aRight):
+		m.movePane(1, false)
+	case km.is(k, aLeft):
+		m.movePane(-1, false)
 	case km.is(k, aAsk):
 		m.overlay = newAskOverlay(m)
 	case km.is(k, aChatInput):
@@ -1435,7 +1483,10 @@ func (m *reviewModel) renderHeader() []string {
 		sortStrings(names)
 		filterNote = sYellow.Render(fmt.Sprintf("%d hidden", hiddenN)) + sDim.Render(" ("+strings.Join(names, ", ")+")")
 	}
-	filterNote += sDim.Render("  ·  ") + sKey.Render(m.keys.key(aFilters)) + sDim.Render(" filters")
+	if m.sess.Filters.Off {
+		filterNote = sYellow.Render("filters off")
+	}
+	filterNote += sDim.Render("  ·  ") + sKey.Render(m.keys.key(aFilters)) + sDim.Render(" filters  ") + sKey.Render(m.keys.key(aFiltersOff)) + sDim.Render(" on/off")
 	pct := 0
 	if s.filtered.files > 0 {
 		pct = s.reviewed.files * 100 / s.filtered.files
@@ -1508,27 +1559,49 @@ func (m *reviewModel) renderHints() string {
 	case m.overlay != nil:
 		h = ""
 	case m.view == viewSummary && m.focus == paneStream:
-		h = km.hint(aDown, "folder", aSelect, "focus folder", aScrollDown, "scroll", aToComment, "findings → comments", aStream, "files", aHelp, "help")
+		h = km.hints(km.pair(aDown, aUp), "folder", aSelect, "focus folder", km.pair(aScrollDown, aScrollUp), "scroll",
+			aToComment, "findings → comments", aStream, "files", aNextPane, "panel", aHelp, "help")
 	case m.focus == paneExplorer:
-		h = km.hint(aSelect, "open", aFocus, "focus", aReviewed, "reviewed", aAttention, "attention", aCopyPath, "copy path", aHideReviewed, "reviewed section", aFilters, "filters", aHelp, "help")
+		h = km.hints(km.pair(aDown, aUp), "move", aSelect, "show", aRight, "open", aFocus, "focus", aReviewed, "reviewed",
+			aAttention, "attention", aCopyPath, "copy path", aHideReviewed, "reviewed section", aFiltersOff, "filters on/off", aNextPane, "panel", aHelp, "help")
 	case m.focus == paneStream:
 		if m.visual >= 0 {
-			h = km.hint(aDown, "extend", aComment, "comment on range", aWiden, "cancel")
+			h = km.hints(km.pair(aDown, aUp), "extend", aComment, "comment on range", aAsk, "ask about range", aWiden, "cancel")
 		} else {
-			h = km.hint(aNextFile, "next file", aNextHunk, "hunk", aReviewed, "reviewed", aFold, "fold", aFocus, "focus", aAsk, "ask", aComment, "comment", aCopyPath, "copy path", aLayout, "layout", aHelp, "help")
+			h = km.hints(km.pair(aNextFile, aPrevFile), "file", km.pair(aNextHunk, aPrevHunk), "hunk", aReviewed, "reviewed", aFold, "fold",
+				aFocus, "focus", aAsk, "ask", aComment, "comment", aVisual, "select", aCopyPath, "copy path", aLayout, "layout", aNextPane, "panel", aHelp, "help")
 		}
 	case m.focus == paneAgent:
 		switch m.tab {
 		case tabChat:
 			if m.typing {
 				h = sKey.Render("enter") + sDim.Render(" send  ") + sKey.Render("esc") + sDim.Render(" stop typing")
-			} else {
-				h = km.hint(aChatInput, "type", aAsk, "ask with @ref", aToComment, "→ comments", aCopyMessage, "copy message", aDown, "message", aScrollDown, "scroll", aSelect, "jump to ref", aCancel, "cancel", aMaximize, "max")
+				break
 			}
+			pairs := []any{km.pair(aDown, aUp), "message", km.pair(aScrollDown, aScrollUp), "scroll", aChatInput, "type", aAsk, "ask with @ref"}
+			if t := m.selectedTurn(); t != nil && t.Ref != nil && t.Ref.Kind == "file" {
+				pairs = append(pairs, aSelect, "show ref in diff")
+			}
+			pairs = append(pairs, aToComment, "→ comments", aCopyMessage, "copy")
+			if t := m.selectedTurn(); t != nil && (t.Status == session.TError || t.Status == session.TCancelled) {
+				pairs = append(pairs, aRetry, "retry")
+			}
+			if m.run != nil {
+				pairs = append(pairs, aCancel, "cancel")
+			}
+			pairs = append(pairs, aWiden, "back", aHelp, "help")
+			h = km.hints(pairs...)
 		case tabComments:
-			h = sKey.Render("y") + sDim.Render(" approve  ") + sKey.Render("e") + sDim.Render(" edit  ") + sKey.Render("R") + sDim.Render(" rewrite  ") +
-				sKey.Render("d") + sDim.Render(" dismiss  ") + sKey.Render("enter") + sDim.Render(" jump  ") + sKey.Render("L") + sDim.Render(" relocate  ") +
-				sKey.Render(km.key(aSubmit)) + sDim.Render(" submit review")
+			pairs := []any{km.pair(aDown, aUp), "comment", aSelect, "show in diff", aApprove, "approve", aEdit, "edit", aRewrite, "rewrite"}
+			if c := m.selectedComment(); c != nil && c.Proposed != "" {
+				pairs = []any{km.pair(aDown, aUp), "comment", aApprove, "accept rewrite", aReject, "reject rewrite"}
+			} else if c != nil && c.Status == session.CDismissed {
+				pairs = append(pairs[:4], aRestore, "restore")
+			} else {
+				pairs = append(pairs, aDismiss, "dismiss", aRelocate, "move to cursor")
+			}
+			pairs = append(pairs, aSubmit, "submit review", aWiden, "back")
+			h = km.hints(pairs...)
 		}
 	}
 	return fit(" "+h, m.width)

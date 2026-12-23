@@ -61,31 +61,54 @@ peak 501 -a codex                            # PR number in this repo, use Codex
 
 ## Keys
 
-`?` shows every key. These are the ones you'll use most:
+`?` shows every key, and the bottom line always shows the keys for the panel
+you're in. The main ones:
+
+**Moving around**
+
+| Key | Action |
+| --- | --- |
+| `tab` / `shift+tab` | next / previous panel (wraps around) |
+| `h` / `l` | panel left / right (stops at the edges) · in the explorer: collapse / open |
+| `esc` | back: cancel a selection → un-maximize → leave the chat/comments panel → widen the focus |
+| `1` · `2` | summary page · file stream |
+| `c` · `A` · `E` · `z` | comments · chat (press again in it to hide) · explorer · maximize |
+| `o` | open the PR in the browser |
+| mouse | wheel scrolls the panel under it · click focuses · click a tab title to switch tabs |
+
+**In the diff**
 
 | Key | Action |
 | --- | --- |
 | `j` / `k`, `]` / `[`, `n` / `N` | line, file, hunk |
-| `tab`, `h` / `l` | move between panels |
 | `r` · `x` · `u` | reviewed · needs attention · clear (works on a file or a folder in the explorer) |
-| `f` · `esc` | focus a folder/file · widen back one level |
-| `1` · `2` | summary page · file stream |
-| `d` | unified / side by side |
-| `space` · `e` | fold a file · expand context around a hunk |
+| `f` | focus a folder/file (`esc` widens back) |
+| `d` · `space` · `e` | unified / side by side · fold a file · expand context around a hunk |
+| `F` · `H` | choose noise filters · filters on / off |
 | `y` · `Y` | copy path · copy `path:line` |
-| `a` | ask with an @ref to the lines / file / folder you're on (`1` explain, `2` summarize, `3` find problems, or type) |
-| `i` | type a normal message in the chat |
-| `m` (`v` to select a range first) | write a comment yourself |
-| `C` · `Y` | turn the agent's answer into comments · copy the agent's message |
-| mouse drag in the chat | select text; releasing copies it (a click selects that message) |
-| `r` (chat panel) | send a failed or stopped message again |
-| `c` · `A` · `E` · `z` | comments · chat panel · explorer · maximize |
-| `S` | submit approved comments as one GitHub review |
+| `v` then `m` or `a` | select lines, then comment on them or ask about them |
+| `m` · `a` | write a comment here · ask with an @ref (`1` explain, `2` summarize, `3` find problems, or type) |
 | `R` | refresh when new commits were pushed |
 
-In the comments panel: `y` approve (or accept a rewrite), `n` reject a
-rewrite, `e` edit, `R` ask the agent to rewrite, `d` dismiss, `u` restore,
-`L` move the comment to the diff cursor, `enter` jump to it.
+**In the chat** (`A`)
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` · `J` / `K` | previous / next message · scroll |
+| `i` or `enter` | type a message (`enter` on a message with an @ref shows it in the diff) |
+| `C` · `Y` | turn the selected answer into comments · copy it |
+| mouse drag | select text; releasing copies it |
+| `r` · `X` | retry a failed / stopped message · cancel the last request (works anywhere) |
+
+**In the comments** (`c`)
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` · `enter` | previous / next comment · show it in the diff (you stay in the list) |
+| `y` · `n` | approve (or accept a rewrite) · reject a rewrite |
+| `e` · `R` · `d` · `u` | edit · ask the agent to rewrite · dismiss · restore |
+| `L` | move the comment to the diff cursor |
+| `S` | submit approved comments as one GitHub review |
 
 ## The chat
 

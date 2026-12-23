@@ -268,3 +268,13 @@ func lipglossBg(s string, c lipgloss.Color) string {
 	s = strings.ReplaceAll(s, "\x1b[49m", seq)
 	return seq + s + "\x1b[0m"
 }
+
+var mdMarks = strings.NewReplacer("**", "", "__", "", "`", "", "~~", "")
+
+// plainPreview is a one-line preview of markdown text without its markup.
+func plainPreview(s string) string {
+	l := strings.TrimSpace(firstLine(s))
+	l = strings.TrimLeft(l, "#> ")
+	l = strings.TrimPrefix(strings.TrimPrefix(l, "- "), "* ")
+	return mdMarks.Replace(l)
+}

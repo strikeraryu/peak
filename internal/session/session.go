@@ -63,6 +63,7 @@ type Filters struct {
 	Presets    map[string]bool `json:"presets"`
 	Globs      []string        `json:"globs"`
 	ShowHidden bool            `json:"show_hidden"`
+	Off        bool            `json:"off,omitempty"` // filters paused: every file is shown normally
 }
 
 // Ref points the agent at what the reviewer is looking at.

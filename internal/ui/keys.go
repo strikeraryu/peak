@@ -64,6 +64,7 @@ const (
 	aRepoAccess   Action = "toggle_repo_access"
 	aOpenPR       Action = "open_pr"
 	aRetry        Action = "retry"
+	aFiltersOff   Action = "toggle_filters"
 	aSessions     Action = "sessions"
 )
 
@@ -81,7 +82,8 @@ var defaultBindings = []binding{
 	{aWiden, []string{"esc"}, "widen scope one level", "View"},
 	{aLayout, []string{"d"}, "unified / side-by-side", "View"},
 	{aHideReviewed, []string{"t"}, "show / hide Reviewed section", "View"},
-	{aFilters, []string{"F"}, "noise filters", "View"},
+	{aFilters, []string{"F"}, "noise filters (choose)", "View"},
+	{aFiltersOff, []string{"H"}, "filters on / off", "View"},
 	{aToggleExpl, []string{"E"}, "toggle explorer", "Panels"},
 	{aToggleAgent, []string{"A"}, "toggle agent panel", "Panels"},
 	{aComments, []string{"c"}, "comments", "Panels"},
@@ -98,8 +100,8 @@ var defaultBindings = []binding{
 	{aBottom, []string{"G", "end"}, "bottom", "Move"},
 	{aNextFile, []string{"]"}, "next file", "Move"},
 	{aPrevFile, []string{"["}, "previous file", "Move"},
-	{aNextHunk, []string{"}", "n"}, "next hunk", "Move"},
-	{aPrevHunk, []string{"{", "N"}, "previous hunk", "Move"},
+	{aNextHunk, []string{"n", "}"}, "next hunk", "Move"},
+	{aPrevHunk, []string{"N", "{"}, "previous hunk", "Move"},
 	{aScrollDown, []string{"J", "ctrl+e"}, "scroll answer / detail down", "Move"},
 	{aScrollUp, []string{"K", "ctrl+y"}, "scroll answer / detail up", "Move"},
 	{aSelect, []string{"enter"}, "open / jump", "Move"},
@@ -185,6 +187,26 @@ func displayKey(k string) string {
 		return "esc"
 	}
 	return strings.ReplaceAll(k, "ctrl+", "^")
+}
+
+// pair shows two actions' keys together, e.g. "j/k".
+func (km *keymap) pair(a, b Action) string { return km.key(a) + "/" + km.key(b) }
+
+// hints renders "key label" pairs; a key is an Action or an already
+// formatted string (from pair).
+func (km *keymap) hints(pairs ...any) string {
+	var parts []string
+	for i := 0; i+1 < len(pairs); i += 2 {
+		var k string
+		switch v := pairs[i].(type) {
+		case Action:
+			k = km.key(v)
+		case string:
+			k = v
+		}
+		parts = append(parts, sKey.Render(k)+" "+sDim.Render(pairs[i+1].(string)))
+	}
+	return strings.Join(parts, "  ")
 }
 
 // hint renders "key label" pairs for the hint bar.

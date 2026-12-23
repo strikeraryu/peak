@@ -157,6 +157,7 @@ func (o *filterOverlay) update(m *reviewModel, msg tea.KeyMsg) (bool, tea.Cmd) {
 		if o.sel < len(filter.Presets) {
 			name := filter.Presets[o.sel].Name
 			f.Presets[name] = !f.Presets[name]
+			f.Off = false // changing a filter turns filtering back on
 			m.invalidate()
 			m.save()
 		}
@@ -394,7 +395,7 @@ func (o *askOverlay) view(m *reviewModel, w, h int) []string {
 		note = "the agent is busy · this will be sent right after the current answer"
 	}
 	body = append(body, sDim.Render(trunc(note, bw-6)))
-	return modal("Ask", body, bw, "enter send · esc cancel")
+	return modal("Ask", body, bw, "tab change ref · 1-3 quick ask · enter send · esc cancel")
 }
 
 // --- edit box ---

@@ -154,7 +154,7 @@ func (m *reviewModel) renderComments(w, h int) []string {
 			flag += sAccent.Render("… ")
 		}
 		loc := fmt.Sprintf("%s:%d", truncLeft(c.Path, max(w/2-4, 8)), c.Line)
-		row := prefix + flag + severityStyle(c.Severity).Render(sevShort(c.Severity)) + " " + sAccent.Render(loc) + " " + sDim.Render(firstLine(c.Body))
+		row := prefix + flag + severityStyle(c.Severity).Render(sevShort(c.Severity)) + " " + sAccent.Render(loc) + " " + sDim.Render(plainPreview(c.Body))
 		if it.idx == m.commentSel && m.focus == paneAgent {
 			row = lipglossBg(fit(row, w), cCursorBg)
 		}

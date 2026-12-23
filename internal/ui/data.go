@@ -55,6 +55,9 @@ type layoutData struct {
 }
 
 func (m *reviewModel) hiddenReason(f *diff.File) string {
+	if m.sess.Filters.Off {
+		return ""
+	}
 	return filter.Reason(f.Path(), m.sess.Filters.Presets, m.sess.Filters.Globs)
 }
 

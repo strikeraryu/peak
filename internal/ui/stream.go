@@ -709,13 +709,14 @@ func (m *reviewModel) commentBoxLines(c *session.Comment, w int) []string {
 	}
 	pad := strings.Repeat(" ", indent)
 	lines := []string{pad + bc.Render("╭"+trunc(head+" ", bw-1)+strings.Repeat("─", max(bw-1-width(head)-1, 0)))}
-	body := wrapText(c.Body, bw-4)
-	const maxBody = 8
+	// Rendered as markdown, like on GitHub (glamour adds a 2-space margin).
+	body := m.md.render(c.Body, bw-1)
+	const maxBody = 10
 	if len(body) > maxBody {
-		body = append(body[:maxBody], "… ("+m.keys.key(aComments)+" to open)")
+		body = append(body[:maxBody], sDim.Render("  … ("+m.keys.key(aComments)+" to read it all)"))
 	}
 	for _, l := range body {
-		lines = append(lines, pad+bc.Render("│ ")+sFg.Render(trunc(l, bw-3)))
+		lines = append(lines, pad+bc.Render("│")+trunc(l, bw-1))
 	}
 	if c.Error != "" {
 		lines = append(lines, pad+bc.Render("│ ")+sErr.Render(trunc("⚠ "+c.Error, bw-3)))

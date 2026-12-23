@@ -171,9 +171,8 @@ func (m *reviewModel) renderChat(w, h int) []string {
 		m.chatInput.Width = w - 3
 		bottom = append(bottom, sAccent.Render("› ")+m.chatInput.View())
 	} else {
-		bottom = append(bottom, sDim.Render("› ")+sKey.Render(m.keys.key(aChatInput))+sDim.Render(" type · ")+
-			sKey.Render(m.keys.key(aAsk))+sDim.Render(" ask with @ref · ")+sKey.Render(m.keys.key(aToComment))+sDim.Render(" → comments · ")+
-			sKey.Render(m.keys.key(aCopyMessage))+sDim.Render(" copy"))
+		bottom = append(bottom, sDim.Render("› ")+sKey.Render(m.keys.key(aChatInput))+sDim.Render(" type a message · ")+
+			sKey.Render(m.keys.key(aAsk))+sDim.Render(" ask about what you're on"))
 	}
 	areaH := h - len(top) - len(bottom)
 	if areaH < 1 {
@@ -264,13 +263,16 @@ func (m *reviewModel) chatKey(k string) (tea.Cmd, bool) {
 			m.cancelLast()
 		}
 	case km.is(k, aSelect):
+		// enter shows the message's @ref in the diff; with nothing to show,
+		// it starts typing.
 		if t != nil && t.Ref != nil && t.Ref.Kind == "file" {
 			if t.Ref.Start > 0 {
-				side := t.Ref.Side
-				m.gotoLine(t.Ref.Path, side, t.Ref.Start)
+				m.gotoLine(t.Ref.Path, t.Ref.Side, t.Ref.Start)
 			} else {
-				m.gotoFile(m.fileIndex(t.Ref.Path), true)
+				m.gotoFile(m.fileIndex(t.Ref.Path), false)
 			}
+		} else {
+			return m.startTyping(), true
 		}
 	default:
 		return nil, false
