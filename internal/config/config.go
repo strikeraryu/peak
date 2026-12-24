@@ -83,7 +83,7 @@ func (c *Config) Agent(agent string) (model, effort string) {
 // Default returns the built-in configuration.
 func Default() *Config {
 	return &Config{
-		DefaultAgent:    "claude",
+		DefaultAgent:    "codex",
 		RepoAccess:      true,
 		Layout:          "auto",
 		AgentPanelWidth: 34,

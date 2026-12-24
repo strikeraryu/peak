@@ -89,15 +89,17 @@ case ":$PATH:" in
 esac
 
 MISSING=""
-for t in git gh claude; do
+for t in git gh; do
 	have "$t" || MISSING="$MISSING $t"
 done
+have codex || have claude || MISSING="$MISSING codex-or-claude"
 if [ -n "$MISSING" ]; then
 	say ""
 	say "peak also needs:$MISSING"
 	say "  git     https://git-scm.com"
 	say "  gh      https://cli.github.com (then: gh auth login)"
-	say "  claude  https://claude.com/claude-code (or codex, with --agent codex)"
+	say "  codex   https://github.com/openai/codex (the default agent)"
+	say "  claude  https://claude.com/claude-code (or use it with --agent claude)"
 fi
 
 say ""

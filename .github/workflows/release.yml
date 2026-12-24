@@ -18,9 +18,12 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go test ./...
+      # The release notes are this version's section of CHANGELOG.md; the
+      # release stops here if it has none.
+      - run: scripts/release-notes.sh "${GITHUB_REF_NAME}" > "${RUNNER_TEMP}/notes.md"
       - uses: goreleaser/goreleaser-action@v6
         with:
           version: "~> v2"
-          args: release --clean
+          args: release --clean --release-notes ${{ runner.temp }}/notes.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -4,11 +4,8 @@ import (
 	"fmt"
 	"strings"
 
-	bkey "github.com/charmbracelet/bubbles/key"
-	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 
 	"github.com/strikeraryu/peak/internal/filter"
 	"github.com/strikeraryu/peak/internal/session"
@@ -27,7 +24,10 @@ func modal(title string, body []string, w int, footer string) []string {
 		lines = append(lines, " "+fit(l, inner))
 	}
 	if footer != "" {
-		lines = append(lines, "", " "+fit(sDim.Render(footer), inner))
+		if !strings.Contains(footer, "\x1b") { // plain hints are dim; a styled one (a question) keeps its colours
+			footer = sDim.Render(footer)
+		}
+		lines = append(lines, "", " "+fit(footer, inner))
 	}
 	lines = append(lines, "")
 	return box(title, lines, w, len(lines)+2, true)
@@ -326,6 +326,36 @@ func newAskOverlay(m *reviewModel) *askOverlay {
 	return o
 }
 
+// shortRefLabel names a ref by its kind and the end of its path, e.g.
+// "Line: …/auth/login.go:12" or "Folder: …/sandbox/". The agent still
+// gets the full path.
+func shortRefLabel(r session.Ref) string {
+	tail := func(p string) string {
+		p = strings.TrimSuffix(p, "/")
+		if i := strings.LastIndex(p, "/"); i >= 0 {
+			return "…/" + p[i+1:]
+		}
+		return p
+	}
+	switch r.Kind {
+	case "dir":
+		return "Folder: " + tail(r.Path) + "/"
+	case "file":
+		if r.Start == 0 {
+			return "File: " + tail(r.Path)
+		}
+		kind, at := "Line", fmt.Sprintf(":%d", r.Start)
+		if r.End > r.Start {
+			kind, at = "Lines", fmt.Sprintf(":%d-%d", r.Start, r.End)
+		}
+		if r.Side == "LEFT" {
+			at += " (old)"
+		}
+		return kind + ": " + tail(r.Path) + at
+	}
+	return "PR"
+}
+
 func parentDir(p string) string {
 	if i := strings.LastIndex(p, "/"); i > 0 {
 		return p[:i]
@@ -367,26 +397,48 @@ func (o *askOverlay) update(m *reviewModel, msg tea.KeyMsg) (bool, tea.Cmd) {
 
 func (o *askOverlay) view(m *reviewModel, w, h int) []string {
 	bw := min(w-4, 96)
-	var chips []string
+	// Refs flow left to right as short chips (kind + the end of the path)
+	// and wrap only when a line is full, so every one, the selected one
+	// included, stays in view.
+	var body []string
+	const lead = 6 // "ref   "
+	line, lineW := "", 0
 	for i, r := range o.refs {
-		label := r.Label()
-		if width(label) > 44 {
-			label = "@…" + truncLeft(strings.TrimPrefix(label, "@"), 40)
+		label := shortRefLabel(r)
+		if lim := bw - 6 - lead - 2; width(label) > lim {
+			label = trunc(label, lim)
 		}
+		chip := sChipDim.Render(label)
 		if i == o.sel {
-			chips = append(chips, sChip.Render(label))
+			chip = sChip.Render(label)
+		}
+		cw := width(chip)
+		if lineW > 0 && lineW+1+cw > bw-6-lead {
+			body = append(body, line)
+			line, lineW = "", 0
+		}
+		if lineW > 0 {
+			line += " "
+			lineW++
+		}
+		line += chip
+		lineW += cw
+	}
+	body = append(body, line)
+	for k := range body {
+		if k == 0 {
+			body[k] = sDim.Render("ref   ") + body[k]
 		} else {
-			chips = append(chips, sChipDim.Render(label))
+			body[k] = strings.Repeat(" ", lead) + body[k]
 		}
 	}
 	o.input.Width = bw - 8
-	body := []string{
-		sDim.Render("ref ") + trunc(strings.Join(chips, " "), bw-8),
-		sDim.Render("    tab to change"),
+	body = append(body,
+		strings.Repeat(" ", lead+1)+sDim.Render("tab / shift+tab to change"),
 		"",
-		sAccent.Render("› ") + o.input.View(),
+		sAccent.Render("› ")+o.input.View(),
 		"",
-	}
+	)
 	if o.input.Value() == "" {
 		body = append(body, sDim.Render("quick: ")+sKey.Render("1")+" explain this   "+sKey.Render("2")+" summarize changes   "+sKey.Render("3")+" find problems", "")
 	}
@@ -396,70 +448,6 @@ func (o *askOverlay) view(m *reviewModel, w, h int) []string {
 	}
 	body = append(body, sDim.Render(trunc(note, bw-6)))
 	return modal("Ask", body, bw, "tab change ref · 1-3 quick ask · enter send · esc cancel")
-}
-
-// --- edit box ---
-
-type editOverlay struct {
-	title   string
-	ta      textarea.Model
-	onSave  func(m *reviewModel, text string)
-	confirm bool // enter was pressed: waiting for y / n
-}
-
-// newlineKeys add a line in the comment box. shift+enter comes in through
-// extendedKey as alt+enter; ⌥ enter (option as alt) arrives the same way.
-var newlineKeys = []string{"shift+enter", "alt+enter"}
-
-func newEditOverlay(title, text string, onSave func(m *reviewModel, text string)) *editOverlay {
-	ta := textarea.New()
-	ta.SetValue(text)
-	ta.ShowLineNumbers = false
-	ta.CharLimit = 0
-	ta.Prompt = "  "
-	ta.FocusedStyle.CursorLine = lipgloss.NewStyle()
-	ta.KeyMap.InsertNewline = bkey.NewBinding(bkey.WithKeys(newlineKeys...))
-	ta.Focus()
-	return &editOverlay{title: title, ta: ta, onSave: onSave}
-}
-
-func (o *editOverlay) update(m *reviewModel, msg tea.KeyMsg) (bool, tea.Cmd) {
-	k := msg.String()
-	if o.confirm {
-		switch k {
-		case "y", "Y", "enter":
-			o.onSave(m, o.ta.Value())
-			return true, nil
-		case "n", "N", "esc":
-			o.confirm = false
-		}
-		return false, nil
-	}
-	switch k {
-	case "esc":
-		return true, nil
-	case "enter":
-		o.confirm = true
-		return false, nil
-	case "ctrl+s":
-		o.onSave(m, o.ta.Value())
-		return true, nil
-	}
-	var cmd tea.Cmd
-	o.ta, cmd = o.ta.Update(msg)
-	return false, cmd
-}
-
-func (o *editOverlay) view(m *reviewModel, w, h int) []string {
-	bw := min(w-4, 100)
-	o.ta.SetWidth(bw - 6)
-	o.ta.SetHeight(min(max(h/2, 8), 24))
-	body := strings.Split(o.ta.View(), "\n")
-	if o.confirm {
-		body = append(body, "", "  "+sYellow.Render("Save this comment?")+"  "+sKey.Render("y")+sDim.Render(" save  ")+sKey.Render("n")+sDim.Render(" keep editing"))
-		return modal(o.title, body, bw, "y save · n keep editing")
-	}
-	return modal(o.title, body, bw, "enter save · shift+enter new line · esc cancel · markdown")
 }
 
 // --- one-line input with presets ---

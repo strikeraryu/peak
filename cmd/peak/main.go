@@ -35,6 +35,7 @@ func main() {
 	flag.StringVar(&opts.Agent, "agent", "", "agent to use: claude or codex")
 	flag.StringVar(&opts.Agent, "a", "", "agent (shorthand)")
 	flag.StringVar(&opts.Dir, "C", "", "run as if started in this directory")
+	flag.BoolVar(&opts.Summary, "summary", false, "new session: the agent writes a summary + review on start")
 	noMouse := flag.Bool("no-mouse", false, "disable mouse support")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: peak [flags] [PR link | owner/repo#N | N]\n       peak update [--check]   update to the latest release\n       peak --version\n\nRun it inside the repo you are reviewing.\n\nFlags:\n")

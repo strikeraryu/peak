@@ -443,3 +443,35 @@ func TestWatchKey(t *testing.T) {
 		t.Fatal("r on a Watch file should mark it reviewed")
 	}
 }
+
+func TestDiffKey(t *testing.T) {
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	m := testModel(t, 200, 50)
+	m.showExplorer, m.showAgent = true, true
+	m.view = viewStream
+	m.focus = paneExplorer
+	key(m, "D")
+	if m.focus != paneStream || m.maximized {
+		t.Fatal("D should focus the Diff panel")
+	}
+	key(m, "D")
+	if !m.maximized {
+		t.Fatal("D in the Diff should maximize it")
+	}
+	key(m, "D")
+	if m.maximized {
+		t.Fatal("D again should restore it")
+	}
+	m.focus = paneAgent
+	key(m, "D")
+	if m.focus != paneStream {
+		t.Fatal("D from the Agent panel should go to the Diff")
+	}
+	title := m.streamTitle(true)
+	if !strings.HasPrefix(ansi.Strip(title), "Diff · ") {
+		t.Fatalf("title: %q", ansi.Strip(title))
+	}
+	if !strings.Contains(title, sTitleKey.Render("D")) {
+		t.Fatal("the D in Diff should be highlighted")
+	}
+}

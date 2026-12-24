@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -12,6 +13,7 @@ import (
 
 	"github.com/strikeraryu/peak/internal/agent"
 	"github.com/strikeraryu/peak/internal/session"
+	"github.com/strikeraryu/peak/internal/vimedit"
 )
 
 // finish fakes the agent replying to the running message.
@@ -312,37 +314,6 @@ func TestCommentMessagesStayInPanel(t *testing.T) {
 	}
 }
 
-func TestCommentBoxEnterConfirms(t *testing.T) {
-	m := testModel(t, 200, 50)
-	saved := ""
-	o := newEditOverlay("New comment", "", func(m *reviewModel, body string) { saved = body })
-	m.overlay = o
-	send := func(msgs ...tea.KeyMsg) {
-		for _, k := range msgs {
-			m.update(k)
-		}
-	}
-	runes := func(s string) tea.KeyMsg { return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(s)} }
-	shiftEnter, _ := parseExtendedKey("\x1b[27;2;13~") // what the terminal sends for shift+enter
-	send(runes("line one"), shiftEnter, runes("two"), tea.KeyMsg{Type: tea.KeyEnter, Alt: true}, runes("three"), tea.KeyMsg{Type: tea.KeyCtrlJ})
-	if v := o.ta.Value(); v != "line one\ntwo\nthree" {
-		t.Fatalf("shift+enter / ⌥ enter should add lines, ctrl+j shouldn't: %q", v)
-	}
-	// enter asks; n goes back to editing with the text kept.
-	send(tea.KeyMsg{Type: tea.KeyEnter})
-	if !o.confirm || !strings.Contains(ansi.Strip(strings.Join(o.view(m, 200, 50), "\n")), "Save this comment?") {
-		t.Fatal("enter should ask to save")
-	}
-	send(runes("n"))
-	if o.confirm || m.overlay == nil || saved != "" || o.ta.Value() != "line one\ntwo\nthree" {
-		t.Fatal("n should keep editing")
-	}
-	send(tea.KeyMsg{Type: tea.KeyEnter}, runes("y"))
-	if m.overlay != nil || saved != "line one\ntwo\nthree" {
-		t.Fatalf("y should save and close: %q", saved)
-	}
-}
-
 func TestEditCommentFromDiff(t *testing.T) {
 	m := testModel(t, 200, 50)
 	m.focus, m.view = paneStream, viewStream
@@ -357,7 +328,7 @@ func TestEditCommentFromDiff(t *testing.T) {
 		t.Fatal("test data needs a comment in the diff")
 	}
 	m.cursor = row
-	if !strings.Contains(hintText(m), "edit comment") {
+	if !strings.Contains(hintText(m), "e edit") {
 		t.Fatalf("hint on a comment: %s", hintText(m))
 	}
 	key(m, "e")
@@ -365,7 +336,7 @@ func TestEditCommentFromDiff(t *testing.T) {
 	if !ok || !strings.HasPrefix(o.title, "Edit comment") {
 		t.Fatal("e on a comment in the diff should open the comment box")
 	}
-	if o.ta.Value() != m.sess.Comment(m.rows[row].cid).Body {
+	if o.ed.Text() != m.sess.Comment(m.rows[row].cid).Body {
 		t.Fatal("the box should hold the comment's text")
 	}
 	// Off a comment, e still expands context.
@@ -574,5 +545,418 @@ func TestApproveMovesToNextComment(t *testing.T) {
 	key(m, "y")
 	if c := m.selectedComment(); c.ID != "c3" || c.Status != session.CEdited {
 		t.Fatalf("accepting a rewrite should stay on it: %s %s", c.ID, c.Status)
+	}
+}
+
+func TestAskRefsAllVisible(t *testing.T) {
+	m := testModel(t, 120, 40)
+	m.focus, m.view = paneStream, viewStream
+	for i, r := range m.rows {
+		if r.kind == rLine {
+			m.cursor = i
+			break
+		}
+	}
+	o := newAskOverlay(m)
+	if len(o.refs) < 3 {
+		t.Fatalf("expected line, file, folder and PR refs, got %d", len(o.refs))
+	}
+	for sel := range o.refs {
+		o.sel = sel
+		view := ansi.Strip(strings.Join(o.view(m, m.width, m.height), "\n"))
+		if want := shortRefLabel(o.refs[sel]); !strings.Contains(view, want) {
+			t.Fatalf("ref %q should be visible:\n%s", want, view)
+		}
+	}
+}
+
+func TestShortRefLabel(t *testing.T) {
+	cases := map[string]session.Ref{
+		"Line: …/SandboxCapability.ts:12": {Kind: "file", Path: "src/sandbox/SandboxCapability.ts", Start: 12},
+		"Lines: …/login.go:3-9 (old)":     {Kind: "file", Path: "a/login.go", Start: 3, End: 9, Side: "LEFT"},
+		"File: …/SandboxCapability.ts":    {Kind: "file", Path: "src/sandbox/SandboxCapability.ts"},
+		"File: main.go":                   {Kind: "file", Path: "main.go"},
+		"Folder: …/sandbox/":              {Kind: "dir", Path: "src/sandbox"},
+		"Folder: src/":                    {Kind: "dir", Path: "src/"},
+		"PR":                              {Kind: "pr"},
+	}
+	for want, r := range cases {
+		if got := shortRefLabel(r); got != want {
+			t.Errorf("shortRefLabel(%+v) = %q, want %q", r, got, want)
+		}
+	}
+}
+
+func TestRetryFollowsCursor(t *testing.T) {
+	m := testModel(t, 200, 50)
+	m.showAgent = true
+	old := &session.Turn{ID: "t1", Kind: session.KChat, Question: "old?", Status: session.TError, Error: "boom"}
+	mid := &session.Turn{ID: "t2", Kind: session.KChat, Question: "fine", Status: session.TDone, Answer: "ok"}
+	last := &session.Turn{ID: "t3", Kind: session.KChat, Question: "last?", Status: session.TCancelled}
+	m.sess.Chat.Turns = []*session.Turn{old, mid, last}
+	key(m, "A")
+	retryShown := func() string {
+		// Message headers say "· error" or "· cancelled"; the hint line at
+		// the bottom also says "r retry", so look only at headers.
+		view := ansi.Strip(strings.Join(m.viewLines(), "\n"))
+		found := ""
+		for _, l := range strings.Split(view, "\n") {
+			if strings.Contains(l, "r retry") && (strings.Contains(l, "· error") || strings.Contains(l, "· cancelled")) {
+				if found != "" {
+					t.Fatalf("r retry should show on one message at most:\n%s", view)
+				}
+				found = l
+			}
+		}
+		return found
+	}
+	// By default the cursor is on the last message.
+	m.chatSel = 2
+	if l := retryShown(); !strings.Contains(l, "cancelled") {
+		t.Fatalf("the last (stopped) message should show r retry: %q", l)
+	}
+	// Move to the old failed one: the label follows, and r retries it.
+	m.chatSel = 0
+	if l := retryShown(); !strings.Contains(l, "error") {
+		t.Fatalf("r retry should follow the cursor to the failed message: %q", l)
+	}
+	key(m, "r")
+	ts := m.sess.Chat.Turns
+	if len(ts) != 3 || ts[0] != mid || ts[len(ts)-1].Question != "old?" || ts[len(ts)-1].Status == session.TError {
+		t.Fatal("r should send the selected failed message again")
+	}
+	// On a message that didn't fail, nothing to retry.
+	m.chatSel = 0 // mid
+	if l := retryShown(); l != "" && strings.Contains(l, "fine") {
+		t.Fatal("a finished message has no retry")
+	}
+}
+
+// typeKeys sends keys to the model: "esc", "enter", "backspace" by name,
+// anything else as typed text.
+func typeKeys(m *reviewModel, keys ...string) {
+	for _, k := range keys {
+		switch k {
+		case "esc":
+			m.update(tea.KeyMsg{Type: tea.KeyEsc})
+		case "enter":
+			m.update(tea.KeyMsg{Type: tea.KeyEnter})
+		case "backspace":
+			m.update(tea.KeyMsg{Type: tea.KeyBackspace})
+		case "ctrl+s":
+			m.update(tea.KeyMsg{Type: tea.KeyCtrlS})
+		default:
+			m.update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)})
+		}
+	}
+}
+
+func TestNewCommentTypesAndSaves(t *testing.T) {
+	m := testModel(t, 200, 50)
+	saved := ""
+	o := newEditOverlay("New comment", "", func(m *reviewModel, body string) { saved = body })
+	m.overlay = o
+	if o.ed.Mode() != vimedit.Insert {
+		t.Fatal("a new comment should start typing")
+	}
+	// enter adds a line while typing; it doesn't save.
+	typeKeys(m, "line one", "enter", "two")
+	if m.overlay == nil || o.ed.Text() != "line one\ntwo" {
+		t.Fatalf("enter should add a line: %q", o.ed.Text())
+	}
+	if v := ansi.Strip(strings.Join(o.view(m, 200, 50), "\n")); !strings.Contains(v, "INSERT") || !strings.Contains(v, "line one") {
+		t.Fatalf("the box should show the mode and the text:\n%s", v)
+	}
+	if v := ansi.Strip(strings.Join(o.view(m, 200, 50), "\n")); !strings.Contains(v, "ctrl+s save") {
+		t.Fatalf("ctrl+s should be in the hints:\n%s", v)
+	}
+	// esc goes to normal mode; enter there saves, without asking.
+	typeKeys(m, "esc")
+	if m.overlay == nil || o.ed.Mode() != vimedit.Normal {
+		t.Fatal("esc while typing should go to normal mode, not close")
+	}
+	typeKeys(m, "enter")
+	if m.overlay != nil || saved != "line one\ntwo" {
+		t.Fatalf("enter in normal mode should save: %q", saved)
+	}
+
+	// ctrl+s saves from any mode.
+	saved = ""
+	m.overlay = newEditOverlay("New comment", "", func(m *reviewModel, body string) { saved = body })
+	typeKeys(m, "quick", "ctrl+s")
+	if m.overlay != nil || saved != "quick" {
+		t.Fatalf("ctrl+s should save: %q", saved)
+	}
+}
+
+func TestVimInCommentBox(t *testing.T) {
+	m := testModel(t, 200, 50)
+	saved := ""
+	o := newEditOverlay("Edit", "first line\nsecond line\nthird", func(m *reviewModel, body string) { saved = body })
+	m.overlay = o
+	if o.ed.Mode() != vimedit.Normal {
+		t.Fatal("an existing comment should open in normal mode")
+	}
+	typeKeys(m, "k", "d", "d") // the cursor starts on the last line
+	if got := o.ed.Text(); got != "first line\nthird" {
+		t.Fatalf("dd should delete the line: %q", got)
+	}
+	typeKeys(m, "g", "g", "0", "d", "w")
+	if got := o.ed.Text(); got != "line\nthird" {
+		t.Fatalf("gg 0 dw: %q", got)
+	}
+	typeKeys(m, "u")
+	if got := o.ed.Text(); got != "first line\nthird" {
+		t.Fatalf("u should undo: %q", got)
+	}
+	typeKeys(m, "V", "j", "y", "G", "p")
+	if got := o.ed.Text(); got != "first line\nthird\nfirst line\nthird" {
+		t.Fatalf("V j y G p: %q", got)
+	}
+	typeKeys(m, "z", "q") // keys vim mode doesn't use are not typed
+	if got := o.ed.Text(); got != "first line\nthird\nfirst line\nthird" {
+		t.Fatalf("unknown keys must not be typed: %q", got)
+	}
+	typeKeys(m, "d", "esc") // esc cancels a half-typed command, and keeps the box open
+	if m.overlay == nil || o.ed.Pending() != "" {
+		t.Fatal("esc should only cancel the pending d")
+	}
+	typeKeys(m, "enter")
+	if saved != "first line\nthird\nfirst line\nthird" || m.overlay != nil {
+		t.Fatalf("enter should save: %q", saved)
+	}
+}
+
+func TestCommentBoxYankCopies(t *testing.T) {
+	m := testModel(t, 200, 50)
+	m.overlay = newEditOverlay("Edit", "hello world", func(m *reviewModel, body string) {})
+	o := m.overlay.(*editOverlay)
+	if _, cmd := o.update(m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")}); cmd != nil {
+		t.Fatal("y alone waits for a motion")
+	}
+	if _, cmd := o.update(m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")}); cmd == nil {
+		t.Fatal("yy should copy to the system clipboard too")
+	}
+}
+
+func TestCommentBoxPaste(t *testing.T) {
+	m := testModel(t, 200, 50)
+	o := newEditOverlay("New comment", "", func(m *reviewModel, body string) {})
+	m.overlay = o
+	m.update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a\nb"), Paste: true})
+	if o.ed.Text() != "a\nb" || o.ed.Mode() != vimedit.Insert {
+		t.Fatalf("a paste goes in as text: %q", o.ed.Text())
+	}
+}
+
+func TestCommentBoxWrapsAndScrolls(t *testing.T) {
+	m := testModel(t, 80, 30)
+	long := strings.Repeat("word ", 40)
+	var lines []string
+	for i := 0; i < 40; i++ {
+		lines = append(lines, fmt.Sprintf("line %d", i))
+	}
+	o := newEditOverlay("Edit", long+"\n"+strings.Join(lines, "\n"), func(m *reviewModel, body string) {})
+	m.overlay = o
+	v := ansi.Strip(strings.Join(o.view(m, 80, 30), "\n"))
+	if !strings.Contains(v, "line 39") {
+		t.Fatalf("the cursor's line (the last) should be in view:\n%s", v)
+	}
+	typeKeys(m, "g", "g")
+	v = ansi.Strip(strings.Join(o.view(m, 80, 30), "\n"))
+	if !strings.Contains(v, "word word") || strings.Contains(v, "line 39") {
+		t.Fatalf("gg should scroll to the top:\n%s", v)
+	}
+	for _, l := range strings.Split(v, "\n") {
+		if ansi.StringWidth(l) > 80 {
+			t.Fatalf("a long line should wrap inside the box: %q", l)
+		}
+	}
+}
+
+func TestCommentBoxAsksBeforeDiscarding(t *testing.T) {
+	m := testModel(t, 200, 50)
+	saved := false
+	m.overlay = newEditOverlay("New comment", "", func(m *reviewModel, body string) { saved = true })
+	typeKeys(m, "draft", "esc", "esc") // to normal mode, then close: there's unsaved text
+	o := m.overlay.(*editOverlay)
+	if o.ask != askDiscard {
+		t.Fatal("closing with unsaved text should ask first")
+	}
+	if v := ansi.Strip(strings.Join(o.view(m, m.width, m.height), "\n")); !strings.Contains(v, "Close without saving?") {
+		t.Fatalf("the question should show:\n%s", v)
+	}
+	typeKeys(m, "n")
+	if m.overlay == nil || o.ask != askNone || o.ed.Text() != "draft" {
+		t.Fatal("n should keep the box open with the text")
+	}
+	typeKeys(m, "esc", "y")
+	if m.overlay != nil || saved {
+		t.Fatal("y should close without saving")
+	}
+
+	// Nothing changed: close straight away.
+	m.overlay = newEditOverlay("Edit comment", "same", func(m *reviewModel, body string) {})
+	typeKeys(m, "esc")
+	if m.overlay != nil {
+		t.Fatal("an unchanged comment should close without asking")
+	}
+}
+
+func TestSubmitReviewChoices(t *testing.T) {
+	m := testModel(t, 200, 50)
+	m.sess.Comments = nil
+	press := func(k string) (bool, tea.Cmd) {
+		return m.overlay.update(m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)})
+	}
+
+	// No comments: only approve is offered.
+	m.confirmSubmit()
+	o, ok := m.overlay.(*submitOverlay)
+	if !ok {
+		t.Fatal("P with no comments should still offer to approve")
+	}
+	v := ansi.Strip(strings.Join(o.view(m, 200, 50), "\n"))
+	if !strings.Contains(v, "a approve") || strings.Contains(v, "c comment") || strings.Contains(v, "request changes") {
+		t.Fatalf("with no comments only approve makes sense:\n%s", v)
+	}
+	if closed, cmd := press("c"); closed || cmd != nil {
+		t.Fatal("c must do nothing without comments")
+	}
+	if closed, cmd := press("esc"); !closed || cmd != nil {
+		t.Fatal("esc cancels and posts nothing")
+	}
+
+	// With comments: comment, approve, request changes.
+	m.sess.Comments = []*session.Comment{{ID: "c1", Path: "a.go", Line: 1, Side: "RIGHT", Body: "hi", Status: session.CApproved}}
+	m.confirmSubmit()
+	v = ansi.Strip(strings.Join(m.overlay.view(m, 200, 50), "\n"))
+	for _, want := range []string{"c comment", "a approve", "r request changes", "1 approved comment"} {
+		if !strings.Contains(v, want) {
+			t.Fatalf("missing %q:\n%s", want, v)
+		}
+	}
+	if closed, cmd := press("x"); closed || cmd != nil {
+		t.Fatal("other keys do nothing")
+	}
+	// (Pressing a/c/r returns the command that posts; it isn't run here.)
+	if closed, cmd := press("a"); !closed || cmd == nil || !m.submitting {
+		t.Fatal("a should start posting the review")
+	}
+}
+
+func TestHeaderShowsPRAndCI(t *testing.T) {
+	m := testModel(t, 200, 50)
+	m.prStatus = &session.PRStatus{State: "OPEN", Decision: "APPROVED", CIPassed: 7, CIFailed: 2}
+	h := ansi.Strip(m.renderHeader()[0])
+	for _, want := range []string{"● open", "✗ 2 of 9 checks failing", "approved"} {
+		if !strings.Contains(h, want) {
+			t.Fatalf("header should show %q: %q", want, h)
+		}
+	}
+	m.prStatus = &session.PRStatus{State: "OPEN", CIPassed: 3}
+	if h := ansi.Strip(m.renderHeader()[0]); !strings.Contains(h, "✓ checks passed") {
+		t.Fatalf("passing CI: %q", h)
+	}
+	m.prStatus = &session.PRStatus{State: "MERGED"}
+	if h := ansi.Strip(m.renderHeader()[0]); !strings.Contains(h, "✓ merged") || strings.Contains(h, "checks") {
+		t.Fatalf("no checks: no CI tag: %q", h)
+	}
+}
+
+func TestOpeningReviewIsOptIn(t *testing.T) {
+	for _, on := range []bool{false, true} {
+		m := testModel(t, 200, 50)
+		m.sess.Chat.Turns = nil
+		m.sess.OpeningReview = on
+		m.init(true)
+		got := m.sess.FirstReview() != nil
+		if got != on {
+			t.Fatalf("opening review on=%v: queued=%v", on, got)
+		}
+	}
+	// The form starts with it off; ←/→ on its row turns it on.
+	p := &pickerModel{mode: pmForm, field: fOpening}
+	if p.opening {
+		t.Fatal("off by default")
+	}
+	p.update(tea.KeyMsg{Type: tea.KeyRight})
+	if !p.opening {
+		t.Fatal("→ should turn it on")
+	}
+}
+
+func TestSavingAnEmptyComment(t *testing.T) {
+	m := testModel(t, 200, 50)
+	// A new comment with nothing written: offer to close.
+	saved := false
+	m.overlay = newEditOverlay("New comment", "", func(m *reviewModel, body string) { saved = true })
+	o := m.overlay.(*editOverlay)
+	typeKeys(m, "ctrl+s")
+	if o.ask != askEmpty || !strings.Contains(ansi.Strip(strings.Join(o.view(m, 200, 50), "\n")), "Nothing written") {
+		t.Fatal("saving nothing should ask")
+	}
+	typeKeys(m, "y")
+	if m.overlay != nil || saved {
+		t.Fatal("y closes without adding a comment")
+	}
+
+	// An existing comment emptied: offer to delete it.
+	c := m.sess.Comments[0]
+	m.editComment(c)
+	o = m.overlay.(*editOverlay)
+	typeKeys(m, "d", "G", "ctrl+s") // dG empties it
+	if o.ask != askEmpty || !strings.Contains(ansi.Strip(strings.Join(o.view(m, 200, 50), "\n")), "Delete it?") {
+		t.Fatalf("an emptied comment should offer to delete: %q", o.ed.Text())
+	}
+	typeKeys(m, "n")
+	if m.overlay == nil || c.Status == session.CDismissed {
+		t.Fatal("n keeps editing")
+	}
+	typeKeys(m, "ctrl+s", "y")
+	if m.overlay != nil || c.Status != session.CDismissed {
+		t.Fatalf("y should delete (dismiss) it: %v", c.Status)
+	}
+}
+
+func TestInsertModeLineCursor(t *testing.T) {
+	m := testModel(t, 200, 50)
+	o := newEditOverlay("New comment", "", func(m *reviewModel, body string) {})
+	m.overlay = o
+	typeKeys(m, "hello")
+	v := ansi.Strip(strings.Join(o.view(m, 200, 50), "\n"))
+	if !strings.Contains(v, "hello▏") {
+		t.Fatalf("typing shows a line cursor:\n%s", v)
+	}
+	typeKeys(m, "esc")
+	if v := ansi.Strip(strings.Join(o.view(m, 200, 50), "\n")); strings.Contains(v, "▏") || !strings.Contains(v, "hello") {
+		t.Fatalf("normal mode uses a block, not the line:\n%s", v)
+	}
+}
+
+func TestApproveAndDismissInDiff(t *testing.T) {
+	m := testModel(t, 200, 50)
+	c := m.sess.Comments[0]
+	row := -1
+	for i, r := range m.rows {
+		if r.kind == rComment && r.cid == c.ID {
+			row = i
+		}
+	}
+	if row < 0 {
+		t.Fatal("the comment should be in the diff")
+	}
+	m.focus, m.cursor = paneStream, row
+	if h := ansi.Strip(m.renderHints()); !strings.Contains(h, "approve") || !strings.Contains(h, "dismiss") {
+		t.Fatalf("hints on a comment: %q", h)
+	}
+	key(m, "y")
+	if c.Status != session.CApproved {
+		t.Fatalf("y on a comment approves it: %v", c.Status)
+	}
+	m.cursor = row
+	key(m, "d")
+	if c.Status != session.CDismissed {
+		t.Fatalf("d on a comment dismisses it: %v", c.Status)
 	}
 }

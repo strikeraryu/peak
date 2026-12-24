@@ -193,33 +193,37 @@ type Chat struct {
 
 // Session is one PR review.
 type Session struct {
-	ID           string    `json:"id"`
-	Repo         string    `json:"repo"` // owner/name
-	RepoPath     string    `json:"repo_path"`
-	Number       int       `json:"number"`
-	Title        string    `json:"title"`
-	URL          string    `json:"url"`
-	Body         string    `json:"body"`
-	Author       string    `json:"author"`
-	BaseRef      string    `json:"base_ref"`
-	HeadRef      string    `json:"head_ref"`
-	BaseSHA      string    `json:"base_sha"`
-	HeadSHA      string    `json:"head_sha"`
-	ReviewMDPath string    `json:"review_md_path"`
-	ReviewMD     string    `json:"review_md"`
-	Agent        string    `json:"agent"`
-	RepoAccess   bool      `json:"repo_access"`
-	CreatedAt    time.Time `json:"created_at"`
-	LastOpened   time.Time `json:"last_opened"`
+	ID           string `json:"id"`
+	Repo         string `json:"repo"` // owner/name
+	RepoPath     string `json:"repo_path"`
+	Number       int    `json:"number"`
+	Title        string `json:"title"`
+	URL          string `json:"url"`
+	Body         string `json:"body"`
+	Author       string `json:"author"`
+	BaseRef      string `json:"base_ref"`
+	HeadRef      string `json:"head_ref"`
+	BaseSHA      string `json:"base_sha"`
+	HeadSHA      string `json:"head_sha"`
+	ReviewMDPath string `json:"review_md_path"`
+	ReviewMD     string `json:"review_md"`
+	Agent        string `json:"agent"`
+	RepoAccess   bool   `json:"repo_access"`
+	// OpeningReview: on start, the agent writes a summary and runs
+	// review.md as the chat's first message.
+	OpeningReview bool      `json:"opening_review,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
+	LastOpened    time.Time `json:"last_opened"`
 
 	Files map[string]*FileState `json:"files"`
 	// Updated lists files that were in Watch or Reviewed and changed in a
 	// new push: they're back in To review, tagged until marked again.
 	Updated      map[string]bool `json:"updated,omitempty"`
 	Filters      Filters         `json:"filters"`
-	Scopes       []Scope         `json:"scopes"` // focus stack, last is current
-	Layout       string          `json:"layout"` // "", "split", "unified"
-	Folded       map[string]bool `json:"folded"` // explicit per-file fold overrides
+	Scopes       []Scope         `json:"scopes"`  // focus stack, last is current
+	Layout       string          `json:"layout"`  // "", "split", "unified"
+	NoWrap       bool            `json:"no_wrap"` // cut long diff lines instead of wrapping them
+	Folded       map[string]bool `json:"folded"`  // explicit per-file fold overrides
 	HideReviewed bool            `json:"hide_reviewed"`
 	CursorFile   string          `json:"cursor_file"`
 	UI           UI              `json:"ui"`
@@ -320,6 +324,44 @@ func (s *Session) Path() string { return s.dir }
 
 // DiffPath is where the cached PR diff lives.
 func (s *Session) DiffPath() string { return filepath.Join(s.dir, "pr.diff") }
+
+// PRStatus is the PR's state on GitHub as last seen by the session list.
+// It lives in its own file (status.json) so the list never rewrites a
+// session another peak might have open.
+type PRStatus struct {
+	State     string    `json:"state"`    // OPEN, CLOSED, MERGED
+	Draft     bool      `json:"draft"`    //
+	Decision  string    `json:"decision"` // APPROVED, CHANGES_REQUESTED, REVIEW_REQUIRED, ""
+	Head      string    `json:"head"`     // head commit on GitHub
+	CIPassed  int       `json:"ci_passed"`
+	CIFailed  int       `json:"ci_failed"`
+	CIRunning int       `json:"ci_running"`
+	CheckedAt time.Time `json:"checked_at"`
+}
+
+func (s *Session) statusPath() string { return filepath.Join(s.dir, "status.json") }
+
+// LoadStatus returns the last saved PR status, or nil.
+func (s *Session) LoadStatus() *PRStatus {
+	b, err := os.ReadFile(s.statusPath())
+	if err != nil {
+		return nil
+	}
+	var st PRStatus
+	if json.Unmarshal(b, &st) != nil {
+		return nil
+	}
+	return &st
+}
+
+// SaveStatus stores the PR status for next time.
+func (s *Session) SaveStatus(st PRStatus) error {
+	b, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(s.statusPath(), b, 0o644)
+}
 
 // UI is how you left the screen: which panels were open, which tab, where
 // the focus was, and the folders folded in Explore.

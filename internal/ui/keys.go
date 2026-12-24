@@ -14,6 +14,7 @@ const (
 	aFocus        Action = "focus"
 	aWiden        Action = "widen"
 	aLayout       Action = "diff_layout"
+	aWrap         Action = "wrap_lines"
 	aReviewed     Action = "reviewed"
 	aUndoReview   Action = "undo_reviewed"
 	aWatch        Action = "watch"
@@ -22,6 +23,7 @@ const (
 	aComments     Action = "comments"
 	aToggleAgent  Action = "toggle_agent_panel"
 	aToggleExpl   Action = "toggle_explorer"
+	aFocusDiff    Action = "focus_diff"
 	aMaximize     Action = "maximize"
 	aFilters      Action = "filters"
 	aCopyPath     Action = "copy_path"
@@ -83,10 +85,12 @@ var defaultBindings = []binding{
 	{aFocus, []string{"f"}, "focus folder / file", "View"},
 	{aWiden, []string{"esc"}, "widen scope one level", "View"},
 	{aLayout, []string{"d"}, "unified / side-by-side", "View"},
+	{aWrap, []string{"W"}, "wrap long lines on / off", "View"},
 	{aHideReviewed, []string{"t"}, "show / hide Reviewed section", "View"},
 	{aFilters, []string{"F"}, "noise filters (choose)", "View"},
 	{aFiltersOff, []string{"X"}, "filters on / off", "View"},
 	{aToggleExpl, []string{"E"}, "go to Explore (again: hide it)", "Panels"},
+	{aFocusDiff, []string{"D"}, "go to the Diff (again: maximize / restore it)", "Panels"},
 	{aToggleAgent, []string{"A"}, "go to the Agent chat (again: hide it)", "Panels"},
 	{aComments, []string{"S"}, "Staged Comments (open / back)", "Panels"},
 	{aMaximize, []string{"z"}, "maximize focused panel", "Panels"},
@@ -133,7 +137,7 @@ var defaultBindings = []binding{
 	{aDismiss, []string{"d"}, "dismiss / delete", "Comments"},
 	{aRestore, []string{"u"}, "restore dismissed", "Comments"},
 	{aRelocate, []string{"L"}, "move comment to diff cursor", "Comments"},
-	{aSubmit, []string{"P"}, "post approved comments as one review", "Comments"},
+	{aSubmit, []string{"P"}, "submit review: comment, approve or request changes", "Comments"},
 	{aOpenPR, []string{"o"}, "open the PR in the browser", "General"},
 	{aSessions, []string{"ctrl+o"}, "back to session picker", "General"},
 	{aHelp, []string{"?"}, "help", "General"},

@@ -131,7 +131,11 @@ func (m *reviewModel) chatLines(w int) ([]string, []int) {
 				add(sAccent.Render(" ▍"))
 			}
 		case session.TError, session.TCancelled:
-			add(head + sErr.Render(" · "+t.Status) + sDim.Render(" · ") + sKey.Render(m.keys.key(aRetry)) + sDim.Render(" retry"))
+			retry := ""
+			if m.canRetry(t) && t == m.selectedTurn() {
+				retry = sDim.Render(" · ") + sKey.Render(m.keys.key(aRetry)) + sDim.Render(" retry")
+			}
+			add(head + sErr.Render(" · "+t.Status) + retry)
 			for _, l := range wrapText(t.Error, w-3) {
 				add(" " + sErr.Render(l))
 			}
@@ -258,7 +262,7 @@ func (m *reviewModel) chatKey(k string) (tea.Cmd, bool) {
 	case km.is(k, aBottom):
 		m.chatSel = n - 1
 		m.chatFollow = true
-	case km.is(k, aRetry) && t != nil && (t.Status == session.TError || t.Status == session.TCancelled):
+	case km.is(k, aRetry) && m.canRetry(t):
 		return m.retryTurn(t), true
 	case km.is(k, aCancel):
 		if t != nil && (t.Status == session.TQueued || t.Status == session.TRunning) {
@@ -320,6 +324,13 @@ func (m *reviewModel) typingKey(msg tea.KeyMsg) tea.Cmd {
 	m.chatInput, cmd = m.chatInput.Update(msg)
 	m.updateMention()
 	return cmd
+}
+
+// canRetry: a failed or stopped message can be sent again; r acts on the
+// message under the cursor, and only that one shows "r retry", so the
+// chat isn't full of them. The cursor sits on the last message by default.
+func (m *reviewModel) canRetry(t *session.Turn) bool {
+	return t != nil && (t.Status == session.TError || t.Status == session.TCancelled)
 }
 
 // agentKey routes keys for the right panel.

@@ -74,7 +74,7 @@ func (m *reviewModel) interruptedCount() int {
 
 // retryTurn sends a failed or stopped message again, as the newest message.
 func (m *reviewModel) retryTurn(t *session.Turn) tea.Cmd {
-	if t.Status != session.TError && t.Status != session.TCancelled {
+	if !m.canRetry(t) {
 		return nil
 	}
 	ts := m.sess.Chat.Turns

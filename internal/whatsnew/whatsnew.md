@@ -1,0 +1,22 @@
+# What's New
+
+Short highlights peak shows the first time it opens after an update: a few
+lines per version, only what you'd notice. The full list is in CHANGELOG.md.
+A version with nothing here shows nothing. "Unreleased" is never shown;
+rename it to the version when releasing.
+
+## Unreleased
+
+## v0.2.0
+
+- The comment box is a vim editor: `esc` for normal mode, `enter` saves there
+- Approve or request changes from peak: `P` submit review
+- PR and CI status on the review screen's top line
+- On a comment in the diff: `y` approve, `e` edit, `d` dismiss
+- The opening summary + review is now optional (off by default)
+
+## v0.1.0
+
+- Review GitHub PRs from the terminal with Claude Code or Codex beside you
+- Stage comments, approve them, and post them as one review with `P`
+- Track files with To review, Watch and Reviewed

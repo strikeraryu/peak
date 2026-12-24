@@ -122,6 +122,7 @@ type reviewModel struct {
 	// toastPending asks for a redraw once the message has had its time.
 	toastPending bool
 	newHead      string
+	prStatus     *session.PRStatus // PR state and CI, from GitHub every few minutes
 	refreshing   bool
 	submitting   bool
 	hl           *highlighter
@@ -252,8 +253,9 @@ func (m *reviewModel) restoreUI() {
 }
 
 func (m *reviewModel) init(isNew bool) tea.Cmd {
+	m.prStatus = m.sess.LoadStatus() // the last known status, until GitHub answers
 	cmds := []tea.Cmd{m.fetchObjects(), m.checkHead(), headTicker()}
-	if isNew {
+	if isNew && m.sess.OpeningReview {
 		m.startOpening()
 	} else if n := m.interruptedCount(); n > 0 {
 		m.flash(fmt.Sprintf("picking up %s left unfinished when peak closed", plural(n, "message", "messages")))
@@ -615,7 +617,22 @@ func (m *reviewModel) targetFiles() ([]int, string) {
 // --- stream movement ---
 
 func (m *reviewModel) moveCursor(d int) {
-	m.cursor = clamp(m.cursor+d, 0, len(m.rows)-1)
+	// One step per line: the extra rows of a wrapped line are skipped.
+	step := 1
+	if d < 0 {
+		step, d = -1, -d
+	}
+	for ; d > 0; d-- {
+		i := m.cursor + step
+		for i > 0 && i < len(m.rows) && m.rows[i].wrap > 0 {
+			i += step
+		}
+		if i < 0 || i >= len(m.rows) {
+			break
+		}
+		m.cursor = i
+	}
+	m.cursor = clamp(m.cursor, 0, len(m.rows)-1)
 	m.ensureVisible()
 	m.syncExplorer()
 }
@@ -901,6 +918,7 @@ func deleteSession(s *session.Session) error {
 type headTickMsg struct{}
 type headMsg struct {
 	sha string
+	st  *session.PRStatus
 	err error
 }
 
@@ -913,8 +931,13 @@ func (m *reviewModel) checkHead() tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		sha, err := gh.HeadSHA(ctx, ref)
-		return headMsg{sha: sha, err: err}
+		// One call gets the head commit, the PR's state and its CI.
+		st, err := gh.FetchStatus(ctx, ref.Repo(), ref.Number)
+		if err != nil {
+			return headMsg{err: err}
+		}
+		ps := toPRStatus(st)
+		return headMsg{sha: st.HeadRefOid, st: &ps}
 	}
 }
 
@@ -1151,14 +1174,19 @@ func (m *reviewModel) update(msg tea.Msg) tea.Cmd {
 	case headTickMsg:
 		cmds = append(cmds, m.checkHead(), headTicker())
 	case headMsg:
+		if msg.st != nil {
+			m.prStatus = msg.st
+			_ = m.sess.SaveStatus(*msg.st) // the session list shows it too
+		}
 		if msg.err == nil && msg.sha != "" && msg.sha != m.sess.HeadSHA {
 			m.newHead = msg.sha
 			m.buildRows()
 		}
 	case refreshMsg:
-		cmds = append(cmds, m.applyRefresh(msg))
+		cmds = append(cmds, m.applyRefresh(msg), m.checkHead())
 	case submitMsg:
 		m.onSubmitted(msg)
+		cmds = append(cmds, m.checkHead()) // an approval changes the review decision
 	case tea.KeyMsg:
 		// Keys only reach the focused pane, so a key means we have focus
 		// even if the terminal never sent a focus event.
@@ -1377,6 +1405,11 @@ func (m *reviewModel) globalKey(k string) tea.Cmd {
 		m.buildRows()
 		m.save()
 		m.flash("layout: " + map[bool]string{true: "side by side", false: "unified"}[m.split()])
+	case km.is(k, aWrap):
+		m.sess.NoWrap = !m.sess.NoWrap
+		m.buildRows()
+		m.save()
+		m.flash("long lines: " + map[bool]string{true: "cut at the edge", false: "wrapped"}[m.sess.NoWrap])
 	case km.is(k, aHideReviewed):
 		m.sess.HideReviewed = !m.sess.HideReviewed
 		m.buildExplorer()
@@ -1420,6 +1453,14 @@ func (m *reviewModel) globalKey(k string) tea.Cmd {
 		m.openTab(tabComments)
 	case km.is(k, aMaximize):
 		m.maximized = !m.maximized
+		m.buildRows()
+	case km.is(k, aFocusDiff):
+		// Go to the Diff; if you're already in it, maximize it (or restore).
+		if m.focus == paneStream {
+			m.maximized = !m.maximized
+		} else {
+			m.focus, m.maximized = paneStream, false
+		}
 		m.buildRows()
 	case km.is(k, aNextPane):
 		m.movePane(1, true)
@@ -1466,6 +1507,18 @@ func (m *reviewModel) openTab(t rightTab) {
 func (m *reviewModel) streamKey(k string) (tea.Cmd, bool) {
 	km := m.keys
 	half := max(m.streamH()/2, 1)
+	// On a comment in the diff, y approves it and d dismisses it, as in
+	// Staged Comments (elsewhere y copies the path and d switches layout).
+	if m.cursor < len(m.rows) && m.rows[m.cursor].kind == rComment && (km.is(k, aApprove) || km.is(k, aDismiss)) {
+		if c := m.sess.Comment(m.rows[m.cursor].cid); c != nil {
+			if km.is(k, aApprove) {
+				m.approveComment(c)
+			} else {
+				m.dismissComment(c)
+			}
+			return nil, true
+		}
+	}
 	switch {
 	case km.is(k, aDown):
 		m.moveCursor(1)
@@ -1735,16 +1788,17 @@ func (m *reviewModel) viewLines() []string {
 		cols = append(cols, box(title, m.renderExplorer(w-2, bh-2), w, bh, focused))
 	}
 	if w := m.streamW(); w > 0 && (!m.maximized || m.focus == paneStream) {
+		focused := m.focus == paneStream && !m.blurred
 		var title string
 		var lines []string
 		if m.view == viewSummary {
-			title = "Summary"
+			title = m.diffTitle("Summary", focused)
 			lines = m.renderSummary(w-2, bh-2)
 		} else {
-			title = m.streamTitle()
+			title = m.streamTitle(focused)
 			lines = m.renderStream(w-2, bh-2)
 		}
-		cols = append(cols, box(title, lines, w, bh, m.focus == paneStream && !m.blurred))
+		cols = append(cols, box(title, lines, w, bh, focused))
 	}
 	m.chatAreaH, m.chatRunVisible = 0, false
 	if w := m.agentW(); w > 0 {
@@ -1785,12 +1839,18 @@ func short(sha string) string {
 	return sha
 }
 
-func (m *reviewModel) streamTitle() string {
+func (m *reviewModel) streamTitle(focused bool) string {
 	mode := "unified"
 	if m.split() {
 		mode = "side by side"
 	}
-	return fmt.Sprintf("Diff · %s", mode)
+	return m.diffTitle(mode, focused)
+}
+
+// diffTitle is the center panel's title: "Diff" with its key (D)
+// highlighted, then what it shows.
+func (m *reviewModel) diffTitle(what string, focused bool) string {
+	return keyTitle("Diff", m.keys.key(aFocusDiff), focused) + keyTitle(" · "+what, "", focused)
 }
 
 func (m *reviewModel) breadcrumb() string {
@@ -1811,8 +1871,20 @@ func (m *reviewModel) breadcrumb() string {
 func (m *reviewModel) renderHeader() []string {
 	s := m.data.stats
 	// repo #N is a terminal hyperlink (cmd/ctrl-click) to the PR; o opens it too.
-	title := ansi.SetHyperlink(m.prURL()) + sBold.Render(fmt.Sprintf("%s #%d", m.sess.Repo, m.sess.Number)) + ansi.ResetHyperlink() +
-		"  " + sKey.Render(m.keys.key(aOpenPR)) + sDim.Render(" open in browser ↗")
+	title := ansi.SetHyperlink(m.prURL()) + sBold.Render(fmt.Sprintf("%s #%d", m.sess.Repo, m.sess.Number)) + ansi.ResetHyperlink()
+	if st := m.prStatus; st != nil {
+		title += "  " + strings.TrimSpace(statusTag(st))
+		if ci := ciTag(st); ci != "" {
+			title += sDim.Render(" · ") + ci
+		}
+		switch st.Decision {
+		case "APPROVED":
+			title += sDim.Render(" · ") + sGreen.Render("approved")
+		case "CHANGES_REQUESTED":
+			title += sDim.Render(" · ") + sRed.Render("changes requested")
+		}
+	}
+	title += "  " + sKey.Render(m.keys.key(aOpenPR)) + sDim.Render(" open in browser ↗")
 	right := m.breadcrumb()
 	gap := m.width - width(title) - width(right) - 2
 	line1 := " " + title
@@ -1986,7 +2058,7 @@ func (m *reviewModel) renderHints() string {
 		if m.visual >= 0 {
 			h = km.hints(km.pair(aDown, aUp), "extend", aComment, "comment on range", aAsk, "ask about range", aWiden, "cancel")
 		} else if m.cursor < len(m.rows) && m.rows[m.cursor].kind == rComment {
-			h = km.hints(aExpand, "edit comment", aSelect, "open in Staged Comments", km.pair(aDown, aUp), "move", aNextPane, "panel", aHelp, "help")
+			h = km.hints(aApprove, "approve", aExpand, "edit", aDismiss, "dismiss", aSelect, "open in Staged Comments", km.pair(aDown, aUp), "move", aNextPane, "panel", aHelp, "help")
 		} else {
 			h = km.hints(km.pair(aNextFile, aPrevFile), "file", km.pair(aNextHunk, aPrevHunk), "hunk", aReviewed, "reviewed", aWatch, "watch", aUndoReview, "undo", aFold, "fold",
 				aFocus, "focus", aAsk, "ask", aComment, "comment", aVisual, "select", aCopyPath, "copy path", aLayout, "layout", aNextPane, "panel", aHelp, "help")
@@ -2003,7 +2075,7 @@ func (m *reviewModel) renderHints() string {
 				pairs = append(pairs, aSelect, "show ref in diff")
 			}
 			pairs = append(pairs, aToComment, "→ comments", aCopyMessage, "copy")
-			if t := m.selectedTurn(); t != nil && (t.Status == session.TError || t.Status == session.TCancelled) {
+			if m.canRetry(m.selectedTurn()) {
 				pairs = append(pairs, aRetry, "retry")
 			}
 			if m.runningTurn() != nil {

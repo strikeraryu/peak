@@ -290,13 +290,7 @@ func (m *reviewModel) commentsKey(k string) (tea.Cmd, bool) {
 				}
 			})
 		case k == "d" || km.is(k, aDismiss):
-			if c.Status == session.CPosted || c.Status == session.CPosting {
-				m.flashAgentErr("already posted")
-				break
-			}
-			c.Status = session.CDismissed
-			m.afterCommentsChanged()
-			m.flashAgent("dismissed · u to restore")
+			m.dismissComment(c)
 		case k == "u" || km.is(k, aRestore):
 			if c.Status == session.CDismissed {
 				c.Status = session.CSuggested
@@ -373,6 +367,17 @@ func (m *reviewModel) selectCommentKeep(id string) {
 	}
 }
 
+// dismissComment sets a comment aside; u in Staged Comments restores it.
+func (m *reviewModel) dismissComment(c *session.Comment) {
+	if c.Status == session.CPosted || c.Status == session.CPosting {
+		m.flashAgentErr("already posted")
+		return
+	}
+	c.Status = session.CDismissed
+	m.afterCommentsChanged()
+	m.flashAgent("dismissed · u in Staged Comments restores it")
+}
+
 func (m *reviewModel) approveComment(c *session.Comment) {
 	switch {
 	case c.Proposed != "":
@@ -427,7 +432,7 @@ func (m *reviewModel) editComment(c *session.Comment) {
 		return
 	}
 	id := c.ID
-	m.overlay = newEditOverlay(fmt.Sprintf("Edit comment · %s:%d", c.Path, c.Line), c.Body, func(m *reviewModel, body string) {
+	o := newEditOverlay(fmt.Sprintf("Edit comment · %s:%d", c.Path, c.Line), c.Body, func(m *reviewModel, body string) {
 		if cc := m.sess.Comment(id); cc != nil && strings.TrimSpace(body) != "" {
 			cc.Body = strings.TrimSpace(body)
 			if cc.Status == session.CSuggested || cc.Status == session.CApproved {
@@ -437,4 +442,11 @@ func (m *reviewModel) editComment(c *session.Comment) {
 			m.afterCommentsChanged()
 		}
 	})
+	// Saving it empty deletes it: dismissed, so u can still bring it back.
+	o.onDelete = func(m *reviewModel) {
+		if cc := m.sess.Comment(id); cc != nil {
+			m.dismissComment(cc)
+		}
+	}
+	m.overlay = o
 }

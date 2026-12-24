@@ -333,4 +333,4 @@ func (m *reviewModel) renderChatInput(w int) string {
 	return left + sCursor.Render(under) + right
 }
 
-var sCursor = lipgloss.NewStyle().Reverse(true)
+var sCursor = lipgloss.NewStyle().Background(cAccent).Foreground(lipgloss.Color("#1a1b26")) // the blue of the rest of the panel

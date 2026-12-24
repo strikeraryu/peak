@@ -6,6 +6,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/strikeraryu/peak/internal/config"
+	"github.com/strikeraryu/peak/internal/whatsnew"
 )
 
 // App switches between the session picker and the review screen.
@@ -14,13 +15,18 @@ type App struct {
 	opts   Options
 	picker *pickerModel
 	review *reviewModel
+	news   *newsBox // What's New after an update, until closed
 	width  int
 	height int
 }
 
 // NewApp builds the root model.
 func NewApp(cfg *config.Config, opts Options) *App {
-	return &App{cfg: cfg, opts: opts, picker: newPicker(cfg, opts)}
+	a := &App{cfg: cfg, opts: opts, picker: newPicker(cfg, opts)}
+	if es := whatsnew.Pending(); len(es) > 0 {
+		a.news = &newsBox{entries: es}
+	}
+	return a
 }
 
 // Init implements tea.Model.
@@ -28,13 +34,19 @@ func (a *App) Init() tea.Cmd {
 	if a.opts.PR != "" && a.picker.repoRoot != "" {
 		return a.picker.submit()
 	}
-	return nil
+	return a.picker.refreshStatuses()
 }
 
 // Update implements tea.Model.
 func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if k, ok := extendedKey(msg); ok {
 		msg = k // shift+enter and friends, reported as modified keys
+	}
+	if k, ok := msg.(tea.KeyMsg); ok && a.news != nil && k.String() != "ctrl+c" {
+		if a.news.key(k) {
+			a.news = nil
+		}
+		return a, nil
 	}
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -68,8 +80,10 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		r.syncExplorer()
 		if msg.warn != "" {
 			r.flashErr(msg.warn)
+		} else if msg.isNew && msg.sess.OpeningReview {
+			r.flash("explorer and diffs are ready · the agent is writing the summary and review")
 		} else if msg.isNew {
-			r.flash("explorer and diffs are ready · the agent is reading the PR in the background")
+			r.flash("explorer and diffs are ready · ask the agent anything in the chat")
 		}
 		a.review = r
 		a.picker.mode = pmList
@@ -89,7 +103,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.review = nil
 			a.picker.reload()
 			a.picker.mode = pmList
-			return a, nil
+			return a, a.picker.refreshStatuses()
 		}
 		return a, cmd
 	}
@@ -120,6 +134,16 @@ func (a *App) View() string {
 		lines = a.review.viewLines()
 	} else {
 		lines = a.picker.view()
+	}
+	if a.news != nil {
+		// What's New is shown on its own; the screen behind it comes after.
+		lines = make([]string, a.height)
+		box := a.news.view(a.width, a.height)
+		bw := 0
+		for _, l := range box {
+			bw = max(bw, width(l))
+		}
+		lines = placeOver(lines, box, max((a.width-bw)/2, 0), max((a.height-len(box))/2, 0))
 	}
 	if len(lines) > a.height {
 		lines = lines[:a.height]

@@ -1,7 +1,7 @@
 # peak: PR review in the terminal
 
 A keyboard-driven tool for reviewing GitHub pull requests with an AI agent
-(Claude Code or Codex) at your side. You get a file explorer, a GitHub-style
+(Codex or Claude Code) at your side. You get a file explorer, a GitHub-style
 stream of every diff, an agent that always knows what you're looking at, and
 your comments, all in one place.
 
@@ -24,8 +24,8 @@ go install github.com/strikeraryu/peak/cmd/peak@latest
 ```
 
 peak needs `git`, [`gh`](https://cli.github.com) (logged in with
-`gh auth login`), and [`claude`](https://claude.com/claude-code) and/or
-`codex` on your PATH.
+`gh auth login`), and [`codex`](https://github.com/openai/codex) (the
+default agent) and/or [`claude`](https://claude.com/claude-code) on your PATH.
 
 ### Update
 
@@ -45,14 +45,16 @@ Run it **from inside the repo you're reviewing**:
 
 ```sh
 cd ~/code/acme-api
-peak                                        # session picker
+peak                                        # session picker (shows each PR's state: open, draft, merged, closed)
 peak https://github.com/acme/api/pull/501 -r ~/notes/review.md
 peak 501 -a codex                            # PR number in this repo, use Codex
+peak 501 --summary                           # also write a summary + review on start
 ```
 
-- The explorer and diffs open right away. The agent conversation starts in
-  the background with an **opening review**: an overview of the PR, plus your
-  **review.md** findings. The summary page (`1`) shows it.
+- The explorer and diffs open right away, and the chat starts empty.
+- **Opening review** (off unless you turn it on: the *Opening* row in the new
+  session form, or `--summary`): the agent's first message is an overview of
+  the PR plus your **review.md** findings. The summary page (`1`) shows it.
 - peak never checks out branches or changes your working tree. PR commits are
   fetched into `refs/peak/*`, and peak keeps its own checkouts of the PR (see
   [Where things live](#where-things-live)).
@@ -62,8 +64,12 @@ peak 501 -a codex                            # PR number in this repo, use Codex
 
 ## Screen
 
+The top line shows the PR's state (open, draft, merged, closed), its CI
+checks (passed, failing, running) and the review decision, checked on GitHub
+when the review opens, after a refresh or a submit, and every 3 minutes.
+
 ```
- acme/api #501 Add SSO login                                     PR › src/auth
+ acme/api #501  ● open · ✓ checks passed · approved  o open in browser ↗   PR › src/auth
  All          48 files  +1,204  −310
  Filtered     31 files    +842  −198   17 hidden (Tests, Lockfiles) · F filters
  To review    22 files    +611  −140
@@ -104,7 +110,7 @@ you're in. The main ones:
 | `z` · `Z` | in Explore: fold / unfold the folder · fold / unfold all folders |
 | `esc` | back: cancel a selection → un-maximize → leave Staged Comments → widen the focus |
 | `1` · `2` | summary page · file stream |
-| `S` · `A` · `E` · `z` | Staged Comments (again: back to the diff) · Agent chat (again: hide) · Explore (again: hide) · maximize the diff or Agent panel (in Explore `z` folds) |
+| `S` · `A` · `E` · `D` · `z` | Staged Comments (again: back to the diff) · Agent chat (again: hide) · Explore (again: hide) · Diff (again: maximize / restore) · maximize the diff or Agent panel (in Explore `z` folds) |
 | `o` | open the PR in the browser |
 | mouse | wheel scrolls the panel under it · click focuses · click a tab title to switch tabs |
 
@@ -115,7 +121,9 @@ you're in. The main ones:
 | `j` / `k`, `]` / `[`, `n` / `N` | line, file, hunk |
 | `r` · `w` · `u` | reviewed · watch (both toggle; on a folder in Explore, all its files) · undo the last `r` or `w` (press again for the one before) |
 | `f` | focus a folder/file (`esc` widens back) |
-| `d` · `space` · `e` | unified / side by side · fold a file · expand context around a hunk (on a comment: edit it) |
+| `d` · `space` · `e` | unified / side by side · fold a file · expand context around a hunk |
+| on a comment: `y` · `e` · `d` | approve it · edit it · dismiss it (`u` in Staged Comments restores it) |
+| `W` | wrap long lines (on by default) or cut them at the panel edge |
 | `X` · `F` | filters on / off · choose which filters apply |
 | `y` · `Y` | copy path · copy `path:line` |
 | `v` then `m` or `a` | select lines, then comment on them or ask about them |
@@ -144,21 +152,35 @@ While typing (`i`), `@` suggests files: the PR's files and folders first, then t
 | `j` / `k` · `enter` | previous / next comment · show it in the diff (you stay in the list) |
 | `y` · `n` | approve (or accept a rewrite) · reject a rewrite |
 | `e` · `R` · `d` · `u` | edit · ask the agent to rewrite · dismiss · restore |
-
-In the comment box (`m` or `e`): `enter` asks "Save this comment?" (`y` save, `n` keep editing), `shift+enter` adds a new line, `esc` cancels.
-
-peak asks the terminal to report `shift+enter` as its own key, the way Claude Code does (xterm modifyOtherKeys; works in Ghostty, and through tmux with `extended-keys on`).
-
 | `L` | move the comment to the diff cursor |
-| `P` | post approved comments as one GitHub review |
+| `P` | submit review: your approved comments as one GitHub review, posted as `c` comment, `a` approve or `r` request changes (with no comments, `a` approves the PR) |
+
+The comment box (`m` or `e`) is a small built-in vim editor (it doesn't read your vim config). A new comment starts in insert mode, an existing one in normal mode; the bottom line shows the mode.
+
+- **Insert:** type; `enter` adds a new line; `esc` goes to normal mode.
+- **Normal:** `enter` saves, `esc` closes. `ctrl+s` saves in any mode.
+- Closing after you wrote or changed something asks "Close without saving?" (`y` close, `n` don't close). Saving an existing comment empty asks "Delete it?" (`y` dismisses it, so `u` in Staged Comments brings it back).
+- Typing shows a thin line cursor; normal mode a block.
+
+| Normal mode | |
+|---|---|
+| `h` `j` `k` `l` · `w` `b` `e` · `0` `^` `$` · `gg` `G` | move (counts work: `3w`, `5j`) |
+| `x` · `dd` · `D` · `cc` · `C` · `J` | delete a character / line / to the end · change line / to the end · join lines |
+| `d` `c` `y` `>` `<` + a motion, `iw` `aw` `ip` `ap` | delete, change, copy, indent over it (`dw`, `ciw`, `y$`, `>j`) |
+| `yy` · `p` `P` | copy a line · paste after / before (copies also go to the system clipboard) |
+| `u` · `ctrl+r` | undo · redo |
+| `i` `a` `I` `A` `o` `O` | start typing |
+| `v` · `V` | select characters / lines; then `d` `y` `c` `>` `<` `p`, `o` to the other end |
+
+For new lines in the chat, peak asks the terminal to report `shift+enter` as its own key, the way Claude Code does (xterm modifyOtherKeys; works in Ghostty, and through tmux with `extended-keys on`).
 
 ## The chat
 
-There is **one conversation per review**: one agent session (Claude Code or
-Codex), resumed for every message, so the agent remembers everything said in
+There is **one conversation per review**: one agent session (Codex or Claude
+Code), resumed for every message, so the agent remembers everything said in
 the review.
 
-1. **Opening review:** when you start the session, the first message sends the
+1. **Opening review** (if you turned it on): when you start the session, the first message sends the
    PR description, file list and diff, and your review.md. The agent replies
    with an overview, changes by folder, files to read first, and findings.
 2. **Ask with a reference (`a`):** the question goes into the same
@@ -186,7 +208,7 @@ access to the base checkout (`--add-dir`). Anything else follows
 your own Claude settings. To allow more (running tests, say), list rules in
 `allow_tools`; for full freedom add e.g.
 `claude_args = ["--permission-mode", "auto"]` to the config. If the agent's session can't be resumed (it expired, for example),
-peak starts a new one and carries over the opening review and recent messages.
+peak starts a new one and carries over the opening review (if any) and recent messages.
 
 ## When the PR changes
 
@@ -204,9 +226,12 @@ banner appears; nothing moves until you press `R`. Then:
 ## Safety
 
 Nothing is posted to GitHub until you approve comments (`y`), press `P`, and
-confirm with `y`. A posted comment is never posted again. If GitHub rejects
-the batch, peak posts the comments one by one, so good ones still go through
-and bad locations are flagged; press `L` to move a flagged comment.
+choose `c` comment, `a` approve or `r` request changes. A posted comment is
+never posted again. If GitHub rejects a comment review, peak posts the
+comments one by one, so good ones still go through and bad locations are
+flagged; press `L` to move a flagged comment. If GitHub rejects an approval or
+a request for changes (for example on your own PR), nothing is posted and
+your comments stay approved, to try again.
 
 ## Where things live
 
@@ -240,7 +265,7 @@ The first of these that exists: `$PEAK_CONFIG`, `~/.config/peak/config.toml`
 (handy for a dotfiles repo), then `~/.peak/config.toml`. Everything is optional:
 
 ```toml
-default_agent = "claude"        # or "codex"
+default_agent = "codex"         # or "claude"
 repo_access = true
 layout = "auto"                 # auto | split | unified
 agent_panel_width = 34          # percent of the terminal
@@ -285,13 +310,21 @@ go test -tags live -run TestLive ./internal/agent/   # checks resume with the re
 | `internal/ui` | Bubble Tea screens |
 | `internal/update` | `peak update`: finds, checks and installs the latest release |
 | `internal/version` | the version stamped in at build time |
+| `internal/whatsnew` | the What's New highlights shown after an update |
 
 ### Releasing
 
-Push a tag and GitHub Actions builds the release (see `.goreleaser.yaml`):
+1. In `CHANGELOG.md`, rename `## Unreleased` to the version, e.g.
+   `## v0.2.0 · 2026-12-30`. This is the full list, and it becomes the GitHub
+   release notes (the release fails if the version has no section).
+2. In `internal/whatsnew/whatsnew.md`, rename `## Unreleased` to the same
+   version: 3 to 5 short highlights, shown the first time peak opens after
+   the update. Leave a version out (or empty) to show nothing for it.
+3. Commit, then push a tag; GitHub Actions builds the release (see
+   `.goreleaser.yaml`):
 
 ```sh
-git tag v0.1.0 && git push origin v0.1.0
+git tag v0.2.0 && git push origin v0.2.0
 ```
 
 It builds peak for macOS and Linux (Intel and ARM), with `checksums.txt`.

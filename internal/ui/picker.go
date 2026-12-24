@@ -32,6 +32,7 @@ const (
 	fReview
 	fAgent
 	fAccess
+	fOpening
 	fStart
 	fCount
 )
@@ -43,6 +44,7 @@ type pickerModel struct {
 	repoErr  string
 
 	sessions []*session.Session
+	statuses map[string]*session.PRStatus // by session ID: saved, then refreshed
 	sel      int
 	mode     pickerMode
 
@@ -50,6 +52,7 @@ type pickerModel struct {
 	review      textinput.Model
 	agentName   string
 	repoAccess  bool
+	opening     bool // summary + review on start; off unless turned on
 	field       int
 	completions []string
 	err         string
@@ -65,6 +68,7 @@ type Options struct {
 	ReviewMD string
 	Agent    string
 	Dir      string
+	Summary  bool // summary + review on start
 }
 
 func newPicker(cfg *config.Config, opts Options) *pickerModel {
@@ -102,6 +106,7 @@ func newPicker(cfg *config.Config, opts Options) *pickerModel {
 	if opts.PR != "" {
 		p.pr.SetValue(opts.PR)
 	}
+	p.opening = opts.Summary
 	p.reload()
 	if len(p.sessions) == 0 || opts.PR != "" {
 		p.openForm()
@@ -119,6 +124,100 @@ func (p *pickerModel) reload() {
 	}
 	p.sessions = ss
 	p.sel = clamp(p.sel, 0, len(ss))
+	p.statuses = map[string]*session.PRStatus{}
+	for _, s := range ss {
+		if st := s.LoadStatus(); st != nil {
+			p.statuses[s.ID] = st
+		}
+	}
+}
+
+// prStatusMsg is a session's PR status, fresh from GitHub.
+type prStatusMsg struct {
+	id string
+	st session.PRStatus
+}
+
+// refreshStatuses asks GitHub for every listed session's PR status in the
+// background; the list shows the saved one until the answer comes.
+func (p *pickerModel) refreshStatuses() tea.Cmd {
+	var cmds []tea.Cmd
+	for _, s := range p.sessions {
+		s := s
+		cmds = append(cmds, func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			st, err := gh.FetchStatus(ctx, s.Repo, s.Number)
+			if err != nil {
+				return nil
+			}
+			ps := toPRStatus(st)
+			_ = s.SaveStatus(ps)
+			return prStatusMsg{id: s.ID, st: ps}
+		})
+	}
+	return tea.Batch(cmds...)
+}
+
+func toPRStatus(st *gh.Status) session.PRStatus {
+	ps := session.PRStatus{State: st.State, Draft: st.IsDraft, Decision: st.ReviewDecision, Head: st.HeadRefOid, CheckedAt: time.Now()}
+	ps.CIPassed, ps.CIFailed, ps.CIRunning = st.CICounts()
+	return ps
+}
+
+// ciTag sums up CI: "✓ checks passed", "✗ 2 of 9 failing", "◌ 3 running";
+// empty when the PR has no checks.
+func ciTag(st *session.PRStatus) string {
+	if st == nil {
+		return ""
+	}
+	total := st.CIPassed + st.CIFailed + st.CIRunning
+	switch {
+	case total == 0:
+		return ""
+	case st.CIFailed > 0:
+		return sRed.Render(fmt.Sprintf("✗ %d of %d checks failing", st.CIFailed, total))
+	case st.CIRunning > 0:
+		return sYellow.Render(fmt.Sprintf("◌ %d of %d checks running", st.CIRunning, total))
+	}
+	return sGreen.Render("✓ checks passed")
+}
+
+// statusTag is the short PR state shown before each session.
+func statusTag(st *session.PRStatus) string {
+	if st == nil {
+		return sDim.Render(fmt.Sprintf("%-8s", "·"))
+	}
+	switch {
+	case st.State == "MERGED":
+		return sAccent2.Render(fmt.Sprintf("%-8s", "✓ merged"))
+	case st.State == "CLOSED":
+		return sRed.Render(fmt.Sprintf("%-8s", "✗ closed"))
+	case st.Draft:
+		return sDim.Render(fmt.Sprintf("%-8s", "◌ draft"))
+	}
+	return sGreen.Render(fmt.Sprintf("%-8s", "● open"))
+}
+
+// statusNotes are the extras: review decision and new commits.
+func statusNotes(s *session.Session, st *session.PRStatus) string {
+	if st == nil {
+		return ""
+	}
+	var parts []string
+	switch st.Decision {
+	case "APPROVED":
+		parts = append(parts, sGreen.Render("approved"))
+	case "CHANGES_REQUESTED":
+		parts = append(parts, sRed.Render("changes requested"))
+	}
+	if st.State == "OPEN" && st.Head != "" && s.HeadSHA != "" && st.Head != s.HeadSHA {
+		parts = append(parts, sYellow.Render("↻ new commits"))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, sDim.Render(" · ")) + sDim.Render(" · ")
 }
 
 func (p *pickerModel) openForm() {
@@ -216,6 +315,7 @@ func (p *pickerModel) create() tea.Cmd {
 	reviewPath := strings.TrimSpace(p.review.Value())
 	agentName := p.agentName
 	access := p.repoAccess
+	opening := p.opening
 	return tea.Batch(pickerTick(), func() tea.Msg {
 		ref, err := gh.ParseRef(prArg, repoName)
 		if err != nil {
@@ -255,6 +355,7 @@ func (p *pickerModel) create() tea.Cmd {
 		s.ReviewMD = reviewMD
 		s.Agent = agentName
 		s.RepoAccess = access
+		s.OpeningReview = opening
 		for _, name := range cfg.DefaultPresets {
 			s.Filters.Presets[name] = true
 		}
@@ -293,6 +394,12 @@ func (p *pickerModel) update(msg tea.Msg) tea.Cmd {
 			p.spin++
 			return pickerTick()
 		}
+	case prStatusMsg:
+		if p.statuses == nil {
+			p.statuses = map[string]*session.PRStatus{}
+		}
+		st := msg.st
+		p.statuses[msg.id] = &st
 	case sessionErrMsg:
 		p.mode = pmForm
 		p.err = msg.err.Error()
@@ -407,6 +514,10 @@ func (p *pickerModel) key(msg tea.KeyMsg) tea.Cmd {
 		if k == "left" || k == "right" || k == " " || k == "h" || k == "l" {
 			p.repoAccess = !p.repoAccess
 		}
+	case fOpening:
+		if k == "left" || k == "right" || k == " " || k == "h" || k == "l" {
+			p.opening = !p.opening
+		}
 	}
 	return nil
 }
@@ -480,8 +591,10 @@ func (p *pickerModel) view() []string {
 				cur = sAccent.Render("▌ ")
 			}
 			prog := fmt.Sprintf("%d/%d reviewed", s.ProgressDone, s.ProgressTotal)
-			line1 := cur + sBold.Render(fmt.Sprintf("#%d ", s.Number)) + sFg.Render(trunc(s.Title, w-40)) + "  " + bar(s.ProgressDone, s.ProgressTotal, 10) + " " + sDim.Render(prog)
-			line2 := "    " + sDim.Render(trunc(fmt.Sprintf("%s · %s · %s · opened %s", s.Repo, s.Agent, s.URL, ago(s.LastOpened)), w-8))
+			st := p.statuses[s.ID]
+			line1 := cur + statusTag(st) + " " + sBold.Render(fmt.Sprintf("#%d ", s.Number)) + sFg.Render(trunc(s.Title, w-49)) + "  " + bar(s.ProgressDone, s.ProgressTotal, 10) + " " + sDim.Render(prog)
+			notes := statusNotes(s, st)
+			line2 := "    " + notes + sDim.Render(trunc(fmt.Sprintf("%s · %s · %s · opened %s", s.Repo, s.Agent, s.URL, ago(s.LastOpened)), w-8-width(notes)))
 			if i == p.sel && p.mode == pmConfirmDelete {
 				line2 = "    " + sErr.Render("Delete this session and its notes? y / n")
 			}
@@ -517,18 +630,28 @@ func (p *pickerModel) view() []string {
 			}
 			return sDim.Render("( ) " + s)
 		}
-		agentLine := radio(p.agentName == "claude", "Claude Code") + "   " + radio(p.agentName == "codex", "Codex")
+		agentLine := radio(p.agentName == "codex", "Codex") + "   " + radio(p.agentName == "claude", "Claude Code")
 		body = append(body, label(fAgent, "Agent")+" "+agentLine)
 		access := radio(p.repoAccess, "agent may read this repo") + "   " + radio(!p.repoAccess, "diff only")
 		body = append(body, label(fAccess, "Context")+" "+access)
+		check := sDim.Render("[ ] summary + review on start")
+		if p.opening {
+			check = sAccent.Render("[x] summary + review on start")
+		}
+		body = append(body, label(fOpening, "Opening")+" "+check)
 		body = append(body, "")
 		btn := sChipDim.Render("Start review")
 		if p.field == fStart {
 			btn = sChip.Render("Start review")
 		}
 		body = append(body, strings.Repeat(" ", 12)+btn)
-		body = append(body, "", sDim.Render("On start, the explorer and diffs open right away. In the background the agent"),
-			sDim.Render("builds an understanding of the PR and runs your review.md in parallel."))
+		if p.opening {
+			body = append(body, "", sDim.Render("On start, the explorer and diffs open right away. The agent writes a summary"),
+				sDim.Render("of the PR and runs your review.md as the chat's first message."))
+		} else {
+			body = append(body, "", sDim.Render("On start, the explorer and diffs open right away, and the chat starts empty:"),
+				sDim.Render("ask the agent anything."))
+		}
 	}
 	if p.err != "" {
 		body = append(body, "", sErr.Render(trunc(p.err, w-4)))

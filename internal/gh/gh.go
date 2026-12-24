@@ -110,6 +110,59 @@ func FetchPR(ctx context.Context, ref PRRef) (*PR, error) {
 	return &pr, nil
 }
 
+// Status is a PR's state, draft flag, review decision, head commit and
+// CI checks.
+type Status struct {
+	State          string  `json:"state"`
+	IsDraft        bool    `json:"isDraft"`
+	ReviewDecision string  `json:"reviewDecision"`
+	HeadRefOid     string  `json:"headRefOid"`
+	Checks         []Check `json:"statusCheckRollup"`
+}
+
+// Check is one CI check: a check run (status + conclusion) or a commit
+// status (state).
+type Check struct {
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+	State      string `json:"state"`
+}
+
+// CICounts sums the checks up: passed, failed and still running.
+func (s *Status) CICounts() (passed, failed, running int) {
+	for _, c := range s.Checks {
+		v := c.Conclusion
+		if c.State != "" {
+			v = c.State // a commit status
+		} else if c.Status != "" && c.Status != "COMPLETED" {
+			v = "PENDING"
+		}
+		switch v {
+		case "SUCCESS", "NEUTRAL", "SKIPPED":
+			passed++
+		case "PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS", "":
+			running++
+		default: // FAILURE, ERROR, CANCELLED, TIMED_OUT, ACTION_REQUIRED, STALE
+			failed++
+		}
+	}
+	return
+}
+
+// FetchStatus asks GitHub for a PR's status (one small gh call).
+func FetchStatus(ctx context.Context, repo string, number int) (*Status, error) {
+	out, err := run(ctx, "", nil, "gh", "pr", "view", strconv.Itoa(number), "--repo", repo,
+		"--json", "state,isDraft,reviewDecision,headRefOid,statusCheckRollup")
+	if err != nil {
+		return nil, fmt.Errorf("gh pr view: %w", err)
+	}
+	var st Status
+	if err := json.Unmarshal(out, &st); err != nil {
+		return nil, err
+	}
+	return &st, nil
+}
+
 // HeadSHA returns the PR's current head commit.
 func HeadSHA(ctx context.Context, ref PRRef) (string, error) {
 	out, err := run(ctx, "", nil, "gh", "pr", "view", strconv.Itoa(ref.Number), "--repo", ref.Repo(), "--json", "headRefOid", "--jq", ".headRefOid")
@@ -259,12 +312,20 @@ type reviewRequest struct {
 	CommitID string          `json:"commit_id"`
 	Body     string          `json:"body,omitempty"`
 	Event    string          `json:"event"`
-	Comments []ReviewComment `json:"comments"`
+	Comments []ReviewComment `json:"comments,omitempty"`
 }
 
-// SubmitReview posts all comments as one COMMENT review and returns its URL.
-func SubmitReview(ctx context.Context, ref PRRef, commit, body string, comments []ReviewComment) (string, error) {
-	req := reviewRequest{CommitID: commit, Body: body, Event: "COMMENT", Comments: comments}
+// Review events: how a review is posted.
+const (
+	EventComment        = "COMMENT"
+	EventApprove        = "APPROVE"
+	EventRequestChanges = "REQUEST_CHANGES"
+)
+
+// SubmitReview posts the comments as one review of the given event
+// (EventComment, EventApprove, EventRequestChanges) and returns its URL.
+func SubmitReview(ctx context.Context, ref PRRef, commit, event, body string, comments []ReviewComment) (string, error) {
+	req := reviewRequest{CommitID: commit, Body: body, Event: event, Comments: comments}
 	data, _ := json.Marshal(req)
 	out, err := run(ctx, "", data, "gh", "api", "-X", "POST",
 		fmt.Sprintf("repos/%s/pulls/%d/reviews", ref.Repo(), ref.Number), "--input", "-")

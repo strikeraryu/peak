@@ -5,6 +5,8 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/mattn/go-runewidth"
 
 	"github.com/strikeraryu/peak/internal/diff"
 	"github.com/strikeraryu/peak/internal/session"
@@ -39,6 +41,7 @@ type srow struct {
 	cid   string
 	cline int
 	text  string
+	wrap  int // 0: a line's first row; 1, 2 …: the rest of a wrapped line
 }
 
 // hunksFor returns the file's hunks with any expanded context applied.
@@ -219,7 +222,12 @@ func (m *reviewModel) buildRows() {
 				rows = append(rows, srow{kind: rHunk, sec: s, file: fi, hunk: hi})
 				if split {
 					for pi, p := range m.pairsFor(fi, hi) {
-						rows = append(rows, srow{kind: rPair, sec: s, file: fi, hunk: hi, idx: pi})
+						r := srow{kind: rPair, sec: s, file: fi, hunk: hi, idx: pi}
+						rows = append(rows, r)
+						for k := 1; k < m.wrapRows(r, cw); k++ {
+							r.wrap = k
+							rows = append(rows, r)
+						}
 						if p.Left != nil && p.Left.Kind == diff.Del {
 							addComments(f.Path(), "LEFT", p.Left.OldNo)
 						}
@@ -229,7 +237,12 @@ func (m *reviewModel) buildRows() {
 					}
 				} else {
 					for li, l := range hunks[hi].Lines {
-						rows = append(rows, srow{kind: rLine, sec: s, file: fi, hunk: hi, idx: li})
+						r := srow{kind: rLine, sec: s, file: fi, hunk: hi, idx: li}
+						rows = append(rows, r)
+						for k := 1; k < m.wrapRows(r, cw); k++ {
+							r.wrap = k
+							rows = append(rows, r)
+						}
 						if l.Kind == diff.Del {
 							addComments(f.Path(), "LEFT", l.OldNo)
 						} else {
@@ -416,7 +429,7 @@ func (m *reviewModel) renderStream(w, h int) []string {
 	for i := m.top; i < len(m.rows) && len(out) < h; i++ {
 		// Rows only change when they are rebuilt or the cursor/selection
 		// moves over them, so cache the rendered string.
-		k := rowKey{i: i, cur: i == m.cursor, focus: m.focus == paneStream, vis: m.inVisual(i)}
+		k := rowKey{i: i, cur: m.onCursorLine(i), focus: m.focus == paneStream, vis: m.inVisual(i)}
 		line, ok := m.rowCache[k]
 		if !ok {
 			line = m.renderRow(i, w)
@@ -435,8 +448,8 @@ func (m *reviewModel) renderStream(w, h int) []string {
 
 func (m *reviewModel) renderRow(i, w int) string {
 	r := m.rows[i]
-	cur := i == m.cursor && m.focus == paneStream
-	curAny := i == m.cursor
+	curAny := m.onCursorLine(i)
+	cur := curAny && m.focus == paneStream
 	marker := " "
 	if m.inVisual(i) {
 		marker = sAccent2.Render("┃")
@@ -618,14 +631,10 @@ func (m *reviewModel) renderUnified(r srow, w int, cur bool) string {
 		signSt = signSt.Background(bg)
 	}
 	gutter := gs.Render(lnum(l.OldNo, nw)+" "+lnum(l.NewNo, nw)+" ") + signSt.Render(sign+" ")
-	code := m.hl.render(f.Path(), l.Text, w-width(gutter), bg, l.Extra)
-	if l.Extra {
-		code = sDim.Render(fit(expandTabs(l.Text), w-width(gutter)))
-		if cur {
-			code = sDim.Background(cCursorBg).Render(fit(expandTabs(l.Text), w-width(gutter)))
-		}
+	if r.wrap > 0 { // the rest of a wrapped line: no numbers, same colours
+		gutter = gs.Render(strings.Repeat(" ", width(gutter)))
 	}
-	return gutter + code
+	return gutter + m.codePart(f.Path(), l, w-width(gutter), bg, cur, r.wrap)
 }
 
 func (m *reviewModel) renderPair(r srow, w int, cur bool) string {
@@ -636,6 +645,13 @@ func (m *reviewModel) renderPair(r srow, w int, cur bool) string {
 	half := (w - 1) / 2
 	rightW := w - 1 - half
 	side := func(l *diff.Line, isLeft bool, hw int) string {
+		if l == nil && r.wrap > 0 {
+			st := lipgloss.NewStyle()
+			if cur {
+				st = st.Background(cCursorBg)
+			}
+			return st.Render(strings.Repeat(" ", hw))
+		}
 		if l == nil {
 			st := lipgloss.NewStyle().Foreground(cFaint)
 			if cur {
@@ -667,17 +683,101 @@ func (m *reviewModel) renderPair(r srow, w int, cur bool) string {
 			signSt = signSt.Background(bg)
 		}
 		g := gs.Render(lnum(n, nw)) + signSt.Render(sign)
+		if r.wrap > 0 {
+			g = gs.Render(strings.Repeat(" ", width(g)))
+		}
 		cw := hw - width(g)
+		if r.wrap >= m.lineRows(l, cw) {
+			// This side's line is shorter: an empty row in its colours.
+			st := lipgloss.NewStyle()
+			if bg != "" {
+				st = st.Background(bg)
+			}
+			return g + st.Render(strings.Repeat(" ", max(cw, 0)))
+		}
+		return g + m.codePart(f.Path(), *l, cw, bg, cur, r.wrap)
+	}
+	return side(p.Left, true, half) + sFaint.Render("│") + side(p.Right, false, rightW)
+}
+
+// codePart draws row k of a diff line's code in width cw: the whole line
+// cut at the edge, or, when wrapping, the k-th piece of it.
+func (m *reviewModel) codePart(path string, l diff.Line, cw int, bg lipgloss.Color, cur bool, k int) string {
+	if cw <= 0 {
+		return ""
+	}
+	full := func(w int) string {
 		if l.Extra {
 			st := sDim
 			if cur {
 				st = st.Background(cCursorBg)
 			}
-			return g + st.Render(fit(expandTabs(l.Text), cw))
+			return st.Render(fit(expandTabs(l.Text), w))
 		}
-		return g + m.hl.render(f.Path(), l.Text, cw, bg, false)
+		return m.hl.render(path, l.Text, w, bg, false)
 	}
-	return side(p.Left, true, half) + sFaint.Render("│") + side(p.Right, false, rightW)
+	lw := runewidth.StringWidth(expandTabs(l.Text))
+	if m.sess.NoWrap || lw <= cw {
+		return full(cw)
+	}
+	piece := ansi.Cut(full(lw), k*cw, (k+1)*cw)
+	if pw := ansi.StringWidth(piece); pw < cw {
+		st := lipgloss.NewStyle()
+		if l.Extra && cur {
+			st = st.Background(cCursorBg)
+		} else if bg != "" {
+			st = st.Background(bg)
+		}
+		piece += st.Render(strings.Repeat(" ", cw-pw))
+	}
+	return piece
+}
+
+// lineRows is how many rows a line's code takes at width cw.
+func (m *reviewModel) lineRows(l *diff.Line, cw int) int {
+	if l == nil || m.sess.NoWrap || cw <= 0 {
+		return 1
+	}
+	lw := runewidth.StringWidth(expandTabs(l.Text))
+	return max((lw+cw-1)/cw, 1)
+}
+
+// wrapRows is how many rows a diff row needs in a stream of width w.
+func (m *reviewModel) wrapRows(r srow, w int) int {
+	if m.sess.NoWrap {
+		return 1
+	}
+	f := m.files[r.file]
+	nw := numW(f)
+	left, right := m.lineAt(r)
+	if r.kind == rLine {
+		l := left
+		if l == nil {
+			l = right
+		}
+		return m.lineRows(l, w-1-(2*nw+4))
+	}
+	half := (w - 2) / 2
+	rightW := w - 2 - half
+	return max(m.lineRows(left, half-(nw+1)), m.lineRows(right, rightW-(nw+1)))
+}
+
+// onCursorLine reports whether row i belongs to the line under the cursor
+// (a wrapped line is several rows).
+func (m *reviewModel) onCursorLine(i int) bool {
+	head := func(j int) int {
+		for j > 0 && j < len(m.rows) && m.rows[j].wrap > 0 {
+			j--
+		}
+		return j
+	}
+	if i == m.cursor {
+		return true
+	}
+	if i < 0 || i >= len(m.rows) || m.cursor >= len(m.rows) {
+		return false
+	}
+	return (m.rows[i].wrap > 0 || m.rows[m.cursor].wrap > 0) && head(i) == head(m.cursor)
 }
 
 // commentBoxLines renders an inline comment box. The result is cached per
