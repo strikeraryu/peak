@@ -224,7 +224,7 @@ func (m *reviewModel) mentionLines(w int) []string {
 	} else if len(items) > mentionShown {
 		more = " · " + plural(len(items), "match", "matches")
 	}
-	out = append(out, sDim.Render(trunc(" ↑↓ choose · tab insert · esc close"+more, w)))
+	out = append(out, trunc(" "+keyHint("↑↓", "choose", "tab", "insert", "esc", "close")+sDim.Render(more), w))
 	return out
 }
 

@@ -251,10 +251,10 @@ func bar(done, total, w int) string {
 		return ""
 	}
 	if total <= 0 {
-		return sFaint.Render(strings.Repeat("░", w))
+		return sDim.Render(strings.Repeat("░", w))
 	}
 	n := done * w / total
-	return sGreen.Render(strings.Repeat("█", n)) + sFaint.Render(strings.Repeat("░", w-n))
+	return sGreen.Render(strings.Repeat("█", n)) + sDim.Render(strings.Repeat("░", w-n))
 }
 
 // lipglossBg paints a background behind an already styled line by
@@ -282,8 +282,8 @@ func plainPreview(s string) string {
 	return mdMarks.Replace(l)
 }
 
-// sTitleKey marks the letter of a panel title that is its toggle key.
-var sTitleKey = lipgloss.NewStyle().Foreground(cYellow).Bold(true).Underline(true)
+// sTitleKey marks the letter of a panel title that is its key (E, D, A, C).
+var sTitleKey = lipgloss.NewStyle().Foreground(lipgloss.Color("#ff9e64")).Bold(true).Underline(true) // orange: stands out on the blue title
 
 // keyTitle renders a panel title with the letter of its toggle key
 // highlighted (Explore, Agent, Staged Comments), in the box's title colours.

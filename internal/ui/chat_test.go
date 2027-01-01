@@ -56,7 +56,7 @@ func TestSingleChatFlow(t *testing.T) {
 	if m.run == nil || m.run.id != m.sess.Chat.Turns[1].ID {
 		t.Fatal("queued message should start next")
 	}
-	if p := m.promptFor(m.sess.Chat.Turns[1]); len(p) > 2000 {
+	if p := m.promptFor(m.sess.Chat.Turns[1]); len(p) > 4000 { // the quick ask and its answer rules, not the PR
 		t.Fatal("follow-ups should be short: the agent session already has the PR")
 	}
 	finish(m, "It adds a flag-level opt-out.", "sess-1")
@@ -339,7 +339,7 @@ func TestEditCommentFromDiff(t *testing.T) {
 	if o.ed.Text() != m.sess.Comment(m.rows[row].cid).Body {
 		t.Fatal("the box should hold the comment's text")
 	}
-	// Off a comment, e still expands context.
+	// Off a comment, e doesn't edit (on a code line it just says where to press it).
 	m.overlay = nil
 	for i, r := range m.rows {
 		if r.kind == rLine || r.kind == rPair {
@@ -349,7 +349,7 @@ func TestEditCommentFromDiff(t *testing.T) {
 	}
 	key(m, "e")
 	if m.overlay != nil {
-		t.Fatal("e on a code line should expand context, not edit")
+		t.Fatal("e on a code line shouldn't edit")
 	}
 }
 
@@ -864,25 +864,23 @@ func TestHeaderShowsPRAndCI(t *testing.T) {
 	}
 }
 
-func TestOpeningReviewIsOptIn(t *testing.T) {
+// New sessions don't queue the chat's old opening review: the Summary is
+// made in the background instead, and the chat starts empty.
+func TestNoOpeningReview(t *testing.T) {
 	for _, on := range []bool{false, true} {
 		m := testModel(t, 200, 50)
 		m.sess.Chat.Turns = nil
-		m.sess.OpeningReview = on
+		m.sess.OpeningReview = on // a session started by an older peak
 		m.init(true)
-		got := m.sess.FirstReview() != nil
-		if got != on {
-			t.Fatalf("opening review on=%v: queued=%v", on, got)
+		if m.sess.FirstReview() != nil {
+			t.Fatalf("opening review on=%v: nothing should be queued in the chat", on)
 		}
 	}
-	// The form starts with it off; ←/→ on its row turns it on.
-	p := &pickerModel{mode: pmForm, field: fOpening}
-	if p.opening {
-		t.Fatal("off by default")
-	}
+	// The form's Summary switch: ←/→ on its row turns it off and on.
+	p := &pickerModel{mode: pmForm, field: fOpening, opening: true}
 	p.update(tea.KeyMsg{Type: tea.KeyRight})
-	if !p.opening {
-		t.Fatal("→ should turn it on")
+	if p.opening {
+		t.Fatal("→ should turn it off")
 	}
 }
 
@@ -958,5 +956,30 @@ func TestApproveAndDismissInDiff(t *testing.T) {
 	key(m, "d")
 	if c.Status != session.CDismissed {
 		t.Fatalf("d on a comment dismisses it: %v", c.Status)
+	}
+}
+
+// A quick ask shows in the chat by its name, marked as a quick ask; the
+// agent still gets the whole prompt, and ↑ in the input skips it.
+func TestQuickAskShowsItsName(t *testing.T) {
+	m := testModel(t, 160, 40)
+	ref := session.Ref{Kind: "file", Path: m.files[0].Path()}
+	m.ask(&ref, "why is this here?")
+	m.askQuick(&ref, "How it works?", "How does this work? Show me the path through the code.")
+	turns := m.sess.Chat.Turns
+	last := turns[len(turns)-1]
+	if last.Title != "How it works?" || !strings.HasPrefix(last.Question, "How does this work?") {
+		t.Fatalf("the agent gets the prompt, the chat the name: %+v", last)
+	}
+	lines, _ := m.chatLines(80)
+	chat := ansi.Strip(strings.Join(lines, "\n"))
+	if !strings.Contains(chat, "⚡ Quick Ask · ") || !strings.Contains(chat, "How it works?") {
+		t.Fatalf("missing the quick ask's name:\n%s", chat)
+	}
+	if strings.Contains(chat, "Show me the path") {
+		t.Fatalf("the prompt shouldn't show:\n%s", chat)
+	}
+	if got := m.sentMessages(); len(got) == 0 || got[len(got)-1] != "why is this here?" {
+		t.Fatalf("↑ recalls only typed messages: %v", got)
 	}
 }

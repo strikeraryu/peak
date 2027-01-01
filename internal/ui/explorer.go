@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"path"
 	"strings"
 
 	"github.com/strikeraryu/peak/internal/session"
@@ -54,7 +55,12 @@ func (m *reviewModel) buildExplorer() {
 		}
 	}
 	var rows []erow
+	filter := m.expFilter != ""
+	pat := newPattern(m.expFilter)
 	for s := 0; s < numSections; s++ {
+		if filter && !m.filterKeeps(pat, m.data.trees[s]) {
+			continue
+		}
 		t := m.data.trees[s]
 		n := len(m.data.sections[s])
 		if s == secHidden && n == 0 {
@@ -79,9 +85,12 @@ func (m *reviewModel) buildExplorer() {
 		var walk func(nd *treeNode, depth int)
 		walk = func(nd *treeNode, depth int) {
 			for _, c := range nd.children {
+				if filter && !m.filterKeeps(pat, c) {
+					continue
+				}
 				if c.isDir {
 					rows = append(rows, erow{kind: eDir, sec: s, node: c, depth: depth})
-					if !m.collapsed[collapseKey(s, c.path)] {
+					if filter || !m.collapsed[collapseKey(s, c.path)] {
 						walk(c, depth+1)
 					}
 				} else {
@@ -90,6 +99,16 @@ func (m *reviewModel) buildExplorer() {
 			}
 		}
 		walk(t, 0)
+	}
+	if filter && len(rows) == 0 {
+		rows = append(rows, erow{kind: eNote, text: "no files match"})
+	}
+	if m.expOrder && !m.orderOn() { // the Review order tab, before Assist has made one
+		note := "the review order shows here once Assist has made it"
+		if !m.assistOn() {
+			note = "the review order comes from Assist, which is off for this review"
+		}
+		rows = append([]erow{{kind: eNote, text: note}, {kind: eNote, text: "files are in folders until then"}}, rows...)
 	}
 	m.erows = rows
 	m.expCursor = clamp(m.expCursor, 0, len(rows)-1)
@@ -146,6 +165,18 @@ func (m *reviewModel) renderExplorer(w, h int) []string {
 		fl = sDim.Render(fmt.Sprintf("⊘ %d hidden: %s", hidden, strings.Join(names, ", ")))
 	} else {
 		fl = sDim.Render("⊘ no files hidden")
+	}
+	if m.expFilter != "" || (m.search.typing && m.search.pane == paneExplorer) {
+		in := m.expFilter
+		if m.search.typing && m.search.pane == paneExplorer {
+			in += sInsertCursor.Render("▏")
+		}
+		n := m.filterCount()
+		unit := "files"
+		if n == 1 {
+			unit = "file"
+		}
+		fl = sKey.Render("/") + in + sDim.Render(fmt.Sprintf(" · %d %s", n, unit))
 	}
 	lines = append(lines, fit(fl, w), sFaint.Render(strings.Repeat("─", w)))
 	listH := h - len(lines)
@@ -205,6 +236,9 @@ func (m *reviewModel) renderERow(i, w, curFile int) string {
 		counts := sGreen.Render(fmt.Sprintf("+%d", nd.st.add)) + " " + sRed.Render(fmt.Sprintf("−%d", nd.st.del))
 		right := counts + prog
 		name := indent + arrow + " " + nd.name + "/"
+		if nd.step {
+			name = indent + arrow + " " + nd.name
+		}
 		nameW := w - 1 - width(right) - 1
 		line = fit(sAccent.Render(trunc(name, nameW)), nameW) + " " + right
 	case eFile:
@@ -223,10 +257,11 @@ func (m *reviewModel) renderERow(i, w, curFile int) string {
 		if m.sess.Updated[f.Path()] {
 			cm = sYellow.Render("↻ ") + cm
 		}
-		if n := m.sess.CommentCount(f.Path()); n > 0 {
-			cm += sAccent2.Render(fmt.Sprintf("✎%d ", n))
+		if n, st := m.commentMark(f.Path()); n > 0 {
+			cm += st.Render(fmt.Sprintf("✎%d ", n))
 		}
-		counts := sGreen.Render(fmt.Sprintf("+%d", f.Additions)) + " " + sRed.Render(fmt.Sprintf("−%d", f.Deletions))
+		add, del := m.fileNums(f)
+		counts := sGreen.Render(fmt.Sprintf("+%d", add)) + " " + sRed.Render(fmt.Sprintf("−%d", del))
 		right := cm + counts
 		nameStyle := sFg
 		if nd.file == curFile {
@@ -238,7 +273,12 @@ func (m *reviewModel) renderERow(i, w, curFile int) string {
 		name := indent + mark + " " + statusMark(f.Status) + " "
 		nameW := w - 1 - width(right) - 1
 		avail := nameW - width(name)
-		line = fit(name+nameStyle.Render(trunc(nd.name, max(avail, 1))), nameW) + " " + right
+		label := nameStyle.Render(trunc(nd.name, max(avail, 1)))
+		// steps mix folders: the file's own folder, when it fits whole
+		if dir := path.Dir(f.Path()); m.orderOn() && r.sec != secHidden && dir != "." && width(nd.name)+2+width(path.Base(dir)) < avail {
+			label += sDim.Render(" " + path.Base(dir) + "/")
+		}
+		line = fit(name+label, nameW) + " " + right
 	}
 	out := prefix + fit(line, w-1)
 	if cur && focused {
@@ -336,4 +376,120 @@ func (m *reviewModel) foldAllDirs(fold bool) {
 			return
 		}
 	}
+}
+
+// expSpot names an explorer row by what it shows, not its index, so it can
+// be found again after the rows change.
+type expSpot struct {
+	kind expKind
+	sec  int
+	path string // dir path, or the file's path
+	file int    // a file under it that stays, to find it if its path changed
+}
+
+// expNextAfter is where the explorer cursor should go when the files in
+// affected leave their section: the next file in the same section (or a
+// collapsed folder, whose files aren't shown), else the previous one, else
+// the section header. Open folders are skipped, so pressing r again never
+// marks a whole folder by surprise.
+func (m *reviewModel) expNextAfter(affected map[int]bool) expSpot {
+	if m.expCursor < 0 || m.expCursor >= len(m.erows) {
+		return expSpot{kind: -1}
+	}
+	cur := m.erows[m.expCursor]
+	here := ""
+	if cur.node != nil {
+		here = cur.node.path
+	}
+	stays := func(r erow) (int, bool) {
+		switch r.kind {
+		case eFile:
+			return r.node.file, !affected[r.node.file]
+		case eDir:
+			keep := -1
+			walkFiles(r.node, func(n *treeNode) {
+				if keep < 0 && !affected[n.file] {
+					keep = n.file
+				}
+			})
+			return keep, keep >= 0
+		}
+		return -1, false
+	}
+	open := func(r erow) bool { // an open folder: its files follow it
+		return r.kind == eDir && (m.expFilter != "" || !m.collapsed[collapseKey(r.sec, r.node.path)])
+	}
+	spot := func(r erow, fi int) expSpot {
+		return expSpot{kind: r.kind, sec: r.sec, path: r.node.path, file: fi}
+	}
+	if cur.kind == eFile || cur.kind == eDir {
+		none := true // nothing under the row moves: it stays
+		walkFiles(cur.node, func(n *treeNode) { none = none && !affected[n.file] })
+		if fi, ok := stays(cur); ok && none {
+			return spot(cur, fi)
+		}
+	}
+	for i := m.expCursor + 1; i < len(m.erows) && m.erows[i].sec == cur.sec && m.erows[i].kind != eSection; i++ {
+		if open(m.erows[i]) {
+			continue
+		}
+		if fi, ok := stays(m.erows[i]); ok {
+			return spot(m.erows[i], fi)
+		}
+	}
+	for i := m.expCursor - 1; i >= 0 && m.erows[i].sec == cur.sec && m.erows[i].kind != eSection; i-- {
+		r := m.erows[i]
+		if open(r) || (r.kind == eDir && here != "" && strings.HasPrefix(here, r.node.path+"/")) {
+			continue // an open folder, or a parent of what moved
+		}
+		if fi, ok := stays(r); ok {
+			return spot(r, fi)
+		}
+	}
+	return expSpot{kind: eSection, sec: cur.sec}
+}
+
+// placeExp puts the explorer cursor on spot after a rebuild.
+func (m *reviewModel) placeExp(s expSpot) {
+	found := func(ok func(erow) bool) bool {
+		for i, r := range m.erows {
+			if ok(r) {
+				m.expCursor = i
+				return true
+			}
+		}
+		return false
+	}
+	switch s.kind {
+	case eFile:
+		if found(func(r erow) bool { return r.kind == eFile && r.node.file == s.file }) {
+			return
+		}
+	case eDir:
+		if found(func(r erow) bool { return r.kind == eDir && r.sec == s.sec && r.node.path == s.path }) {
+			return
+		}
+	}
+	if s.file >= 0 && s.kind != eSection {
+		// The row changed shape (a folder merged or collapsed): the
+		// deepest row in the section that still holds that file.
+		p := m.files[s.file].Path()
+		best := -1
+		for i, r := range m.erows {
+			if r.sec != s.sec || r.node == nil {
+				continue
+			}
+			if (r.kind == eFile && r.node.file == s.file) || (r.kind == eDir && strings.HasPrefix(p, r.node.path+"/")) {
+				best = i
+			}
+		}
+		if best >= 0 {
+			m.expCursor = best
+			return
+		}
+	}
+	if s.kind >= 0 && found(func(r erow) bool { return r.kind == eSection && r.sec == s.sec }) {
+		return
+	}
+	m.expCursor = clamp(m.expCursor, 0, max(len(m.erows)-1, 0))
 }

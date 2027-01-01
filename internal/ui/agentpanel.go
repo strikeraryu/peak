@@ -1,13 +1,18 @@
 package ui
 
 import (
+	"regexp"
+
 	"fmt"
+	"github.com/charmbracelet/x/ansi"
 	"strings"
 	"sync"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/glamour"
+	gansi "github.com/charmbracelet/glamour/ansi"
+	"github.com/charmbracelet/glamour/styles"
 
 	"github.com/strikeraryu/peak/internal/session"
 )
@@ -33,7 +38,7 @@ func (r *mdRenderer) render(text string, w int) []string {
 	tr, ok := r.renderers[w]
 	if !ok {
 		var err error
-		tr, err = glamour.NewTermRenderer(glamour.WithStandardStyle("dark"), glamour.WithWordWrap(max(w-4, 10)))
+		tr, err = glamour.NewTermRenderer(glamour.WithStyles(mdStyle()), glamour.WithWordWrap(0)) // peak wraps it: see hangIndent
 		if err != nil {
 			return wrapText(text, w)
 		}
@@ -43,7 +48,7 @@ func (r *mdRenderer) render(text string, w int) []string {
 	if err != nil {
 		return wrapText(text, w)
 	}
-	lines := strings.Split(strings.Trim(out, "\n"), "\n")
+	lines := hangIndent(strings.Split(strings.Trim(out, "\n"), "\n"), max(w-4, 10))
 	if len(r.cache) > 300 {
 		r.cache = map[string][]string{}
 	}
@@ -51,14 +56,70 @@ func (r *mdRenderer) render(text string, w int) []string {
 	return lines
 }
 
-// commentOrder lists comments grouped by status for the comments tab.
-var commentGroups = []string{session.CSuggested, session.CEdited, session.CApproved, session.CPosting, session.CPosted, session.CDismissed}
+// mdStyle is glamour's dark style with inline code in colour only: a
+// background behind it breaks up when a path wraps onto the next line.
+func mdStyle() gansi.StyleConfig {
+	st := styles.DarkStyleConfig
+	st.Code.Prefix, st.Code.Suffix, st.Code.BackgroundColor = "", "", nil
+	return st
+}
+
+var listMark = regexp.MustCompile(`^( *)(• |\d+\. )`)
+
+// hangIndent wraps glamour's unwrapped lines to w: list items wrap under
+// their own text, not back under the bullet or number, and other lines
+// keep their indent.
+func hangIndent(lines []string, w int) []string {
+	var out []string
+	for _, l := range lines {
+		l = trimRightCells(l)
+		plain := ansi.Strip(l)
+		if strings.TrimSpace(plain) == "" {
+			out = append(out, "")
+			continue
+		}
+		lead := len(plain) - len(strings.TrimLeft(plain, " "))
+		if m := listMark.FindStringSubmatch(plain); m != nil {
+			lead += ansi.StringWidth(m[2])
+		}
+		if ansi.StringWidth(l) <= w || lead >= w-10 {
+			out = append(out, l)
+			continue
+		}
+		head := ansi.Cut(l, 0, lead)
+		pad := strings.Repeat(" ", lead)
+		for k, part := range strings.Split(ansi.Wordwrap(ansi.TruncateLeft(l, lead, ""), w-lead, ""), "\n") {
+			part = trimRightCells(part) + "\x1b[0m" // a style cut by the wrap ends here
+			if k == 0 {
+				out = append(out, head+part)
+			} else {
+				out = append(out, pad+strings.TrimLeft(part, " "))
+			}
+		}
+	}
+	return out
+}
+
+// trimRightCells drops trailing spaces, keeping the styles.
+func trimRightCells(s string) string {
+	plain := ansi.Strip(s)
+	n := len(plain) - len(strings.TrimRight(plain, " "))
+	if n == 0 {
+		return s
+	}
+	return ansi.Truncate(s, ansi.StringWidth(s)-n, "")
+}
+
+// commentGroups is the order of Staged Comments' sections: what needs you
+// first, then what's posted, then threads that are done on GitHub.
+var commentGroups = []string{session.CSuggested, session.CEdited, session.CApproved, session.CPosting, session.CPosted, cRemote, gOutdated, gResolved, session.CDismissed}
 
 func (m *reviewModel) orderedComments() []*session.Comment {
+	all := append(append([]*session.Comment(nil), m.sess.Comments...), m.remote...)
 	var out []*session.Comment
-	for _, st := range commentGroups {
-		for _, c := range m.sess.Comments {
-			if c.Status == st {
+	for _, g := range commentGroups {
+		for _, c := range all {
+			if m.groupOf(c) == g {
 				out = append(out, c)
 			}
 		}
@@ -97,18 +158,19 @@ func (m *reviewModel) renderComments(w, h int) []string {
 		return padLines(msg, h)
 	}
 	m.commentSel = clamp(m.commentSel, 0, len(cs)-1)
-	listH := min(len(cs)+countGroups(cs), max(h*2/5, 4))
+	listH := min(len(cs)+m.countGroups(cs), max(h*2/5, 4))
 	type item struct {
 		header string
 		idx    int
+		st     string
 	}
 	var items []item
 	last := ""
 	for i, c := range cs {
-		if c.Status != last {
+		if g := m.groupOf(c); g != last {
 			n := 0
 			for _, x := range cs {
-				if x.Status == c.Status {
+				if m.groupOf(x) == g {
 					n++
 				}
 			}
@@ -116,8 +178,16 @@ func (m *reviewModel) renderComments(w, h int) []string {
 			if c.Status == session.CApproved {
 				label += " · queued for review"
 			}
-			items = append(items, item{header: fmt.Sprintf("%s (%d)", label, n), idx: -1})
-			last = c.Status
+			switch g {
+			case cRemote:
+				label = "ON GITHUB · read-only"
+			case gOutdated:
+				label = "OUTDATED · code changed, not resolved"
+			case gResolved:
+				label = "RESOLVED"
+			}
+			items = append(items, item{header: fmt.Sprintf("%s (%d)", label, n), idx: -1, st: g})
+			last = g
 		}
 		items = append(items, item{idx: i})
 	}
@@ -127,15 +197,23 @@ func (m *reviewModel) renderComments(w, h int) []string {
 			selRow = k
 		}
 	}
-	start := 0
-	if selRow >= listH {
-		start = selRow - listH + 1
+	// The list scrolls only when the cursor would leave it.
+	if selRow < m.commentTop {
+		m.commentTop = selRow
+		if selRow > 0 && items[selRow-1].idx < 0 {
+			m.commentTop = selRow - 1 // keep its group's heading in view
+		}
 	}
+	if selRow >= m.commentTop+listH {
+		m.commentTop = selRow - listH + 1
+	}
+	m.commentTop = clamp(m.commentTop, 0, max(len(items)-listH, 0))
+	start := m.commentTop
 	var lines []string
 	for k := start; k < len(items) && len(lines) < listH; k++ {
 		it := items[k]
 		if it.idx < 0 {
-			lines = append(lines, commentStatusStyle(strings.ToLower(strings.SplitN(it.header, " ", 2)[0])).Bold(true).Render(" "+it.header))
+			lines = append(lines, commentStatusStyle(it.st).Bold(true).Render(" "+it.header))
 			continue
 		}
 		c := cs[it.idx]
@@ -152,6 +230,12 @@ func (m *reviewModel) renderComments(w, h int) []string {
 		}
 		if c.Rewriting {
 			flag += sAccent.Render("… ")
+		}
+		if t := m.threadOf[c.ID]; t != nil && t.Resolved {
+			flag += sGreen.Render("✓ ")
+		}
+		if c.Status == cRemote {
+			flag += sDim.Render(c.Source + " ")
 		}
 		loc := fmt.Sprintf("%s:%d", truncLeft(c.Path, max(w/2-4, 8)), c.Line)
 		row := prefix + flag + severityStyle(c.Severity).Render(sevShort(c.Severity)) + " " + sAccent.Render(loc) + " " + sDim.Render(plainPreview(c.Body))
@@ -170,10 +254,10 @@ func (m *reviewModel) renderComments(w, h int) []string {
 	return padLines(lines, h)
 }
 
-func countGroups(cs []*session.Comment) int {
+func (m *reviewModel) countGroups(cs []*session.Comment) int {
 	seen := map[string]bool{}
 	for _, c := range cs {
-		seen[c.Status] = true
+		seen[m.groupOf(c)] = true
 	}
 	return len(seen)
 }
@@ -208,6 +292,9 @@ func (m *reviewModel) commentDetail(c *session.Comment, w int) []string {
 	if c.Severity != "" {
 		meta += " · " + c.Severity
 	}
+	if c.Status == cRemote {
+		meta = c.Source + " on GitHub · read-only"
+	}
 	lines = append(lines, sDim.Render(" "+meta))
 	if c.Error != "" {
 		for _, l := range wrapText("⚠ "+c.Error, w-2) {
@@ -219,6 +306,9 @@ func (m *reviewModel) commentDetail(c *session.Comment, w int) []string {
 	}
 	lines = append(lines, "")
 	lines = append(lines, m.md.render(c.Body, w)...)
+	if t := m.threadOf[c.ID]; t != nil {
+		lines = append(lines, m.threadDetail(t, w)...)
+	}
 	if c.Rewriting {
 		lines = append(lines, "", sAccent.Render(" agent is rewriting… (progress in the chat)"))
 	}
@@ -282,13 +372,7 @@ func (m *reviewModel) commentsKey(k string) (tea.Cmd, bool) {
 				m.flashAgentErr("already posted")
 				break
 			}
-			id := c.ID
-			m.overlay = newInputOverlay("Rewrite comment", "How should the agent change it?", rewritePresets, func(m *reviewModel, s string) {
-				if cc := m.sess.Comment(id); cc != nil {
-					m.rewriteComment(cc, s)
-					m.flashAgent("agent is rewriting the comment…")
-				}
-			})
+			m.askRewrite(c)
 		case k == "d" || km.is(k, aDismiss):
 			m.dismissComment(c)
 		case k == "u" || km.is(k, aRestore):
@@ -369,6 +453,9 @@ func (m *reviewModel) selectCommentKeep(id string) {
 
 // dismissComment sets a comment aside; u in Staged Comments restores it.
 func (m *reviewModel) dismissComment(c *session.Comment) {
+	if m.isRemote(c) {
+		return
+	}
 	if c.Status == session.CPosted || c.Status == session.CPosting {
 		m.flashAgentErr("already posted")
 		return
@@ -379,6 +466,9 @@ func (m *reviewModel) dismissComment(c *session.Comment) {
 }
 
 func (m *reviewModel) approveComment(c *session.Comment) {
+	if m.isRemote(c) {
+		return
+	}
 	switch {
 	case c.Proposed != "":
 		c.Body, c.Proposed = c.Proposed, ""
@@ -405,6 +495,9 @@ func (m *reviewModel) approveComment(c *session.Comment) {
 }
 
 func (m *reviewModel) relocateComment(c *session.Comment) {
+	if m.isRemote(c) {
+		return
+	}
 	if c.Status == session.CPosted {
 		m.flashAgentErr("already posted")
 		return
@@ -413,6 +506,10 @@ func (m *reviewModel) relocateComment(c *session.Comment) {
 		return
 	}
 	r := m.rows[m.cursor]
+	if why := m.sinceBlocks(r); why != "" {
+		m.flashAgentErr(why)
+		return
+	}
 	side, line, ok := m.target(r)
 	if !ok || r.file < 0 {
 		m.flashAgentErr("put the diff cursor on a line first")
@@ -427,6 +524,9 @@ func (m *reviewModel) relocateComment(c *session.Comment) {
 
 // editComment opens the comment box on an existing comment.
 func (m *reviewModel) editComment(c *session.Comment) {
+	if m.isRemote(c) {
+		return
+	}
 	if c.Status == session.CPosted {
 		m.flashAgentErr("already posted · edit it on GitHub")
 		return

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -40,6 +41,7 @@ type viewKind int
 const (
 	viewStream viewKind = iota
 	viewSummary
+	viewCommits
 )
 
 // reviewModel is the main review screen.
@@ -72,10 +74,12 @@ type reviewModel struct {
 	cursor    int
 	top       int
 	visual    int
-	hunkCache map[int][]diff.Hunk
+	hunkCache map[int]hunkEntry
 	pairCache map[[2]int][]diff.Pair
 	boxCache  map[string][]string
-	expand    map[string]map[int]int
+	threadOf  map[string]*gh.Thread // GitHub review threads, by comment id (in memory)
+	remote    []*session.Comment    // other reviewers' comments, read-only
+	expand    map[string]map[int]grow
 	content   map[string][]string
 	loading   map[string]bool
 	objectsOK bool
@@ -85,6 +89,34 @@ type reviewModel struct {
 	expCursor int
 	expTop    int
 	collapsed map[string]bool
+	expFilter string // "/" in Explore: only files whose path contains it
+
+	// "since watched" diffs of Watch files, by path, and the ones to ask
+	// git for.
+	rowFiles    []*diff.File // the files m.rows were built from
+	sinceCache  map[string]*sinceDiff
+	sinceWanted []string
+	keepWanted  bool // a watch point to protect from git's cleanup
+
+	search searchState // "/" in the Diff
+
+	// the Commits page, and the range chosen there (m.sess.Range)
+	commits        []gh.Commit
+	commitsHead    string // the head they were read at
+	commitsErr     error
+	commitsLoading bool
+	commitSel      int // 0: All changes, 1..n: the commits
+	commitTop      int
+	rangeFiles     map[string]gh.FileChange // files the range changed (nil: not known yet)
+	rangeFull      map[string]bool          // files t switched to the full diff
+	rangePending   bool                     // waiting for the commits to be fetched
+	prevSeen       string                   // the head when the session was last open
+	lastReview     gh.LastReview            // your newest review on the PR, from GitHub
+	as             *assistState             // the Summary, made in the background
+	bud            *buddy                   // Peeker, in the top right corner
+	gone           string                   // why this window can't save the session any more
+	expOrder       bool                     // Explore's Review order tab (2): files by step, not folder
+	commentTop     int                      // first row shown in the Staged Comments list
 
 	// right panel
 	chatSel          int
@@ -102,6 +134,7 @@ type reviewModel struct {
 	detailScroll     int
 	summarySel       int
 	summaryTop       int
+	sumOpen          map[string]bool // Summary tab: steps opened or closed by hand
 
 	// the agent conversation: at most one message runs at a time
 	run *running
@@ -168,8 +201,9 @@ func newReviewModel(cfg *config.Config, s *session.Session, files []*diff.File, 
 		focus:        paneStream,
 		showExplorer: true, showAgent: true,
 		visual:    -1,
-		hunkCache: map[int][]diff.Hunk{}, pairCache: map[[2]int][]diff.Pair{}, boxCache: map[string][]string{},
-		expand: map[string]map[int]int{}, content: map[string][]string{}, loading: map[string]bool{},
+		hunkCache: map[int]hunkEntry{}, pairCache: map[[2]int][]diff.Pair{}, boxCache: map[string][]string{},
+		expand: map[string]map[int]grow{}, content: map[string][]string{}, loading: map[string]bool{},
+		sinceCache: map[string]*sinceDiff{},
 		collapsed:  map[string]bool{},
 		chatInput:  newChatInput(),
 		mention:    mentionState{closed: -1},
@@ -184,21 +218,30 @@ func newReviewModel(cfg *config.Config, s *session.Session, files []*diff.File, 
 		s.Layout = cfg.Layout
 	}
 	s.LastOpened = time.Now()
+	m.prevSeen = s.SeenHead
+	m.adoptWatchPoints()
+	m.loadRange()
+	m.as = newAssistState(s)
+	m.as.checkSkim(m.files) // older answers put real changes in Quick look
+	m.bud = newBuddy(nil)
 	m.recompute()
 	m.buildExplorer()
 	if isNew {
 		m.view = viewStream
 	}
 	m.restoreUI()
+	if m.expOrder { // left on the Review order tab
+		m.invalidate()
+	}
 	return m
 }
 
 // uiState is the screen as it is now, to store in the session.
 func (m *reviewModel) uiState() session.UI {
-	u := session.UI{Saved: true, Explorer: m.showExplorer, Agent: m.showAgent, Maximized: m.maximized}
+	u := session.UI{Saved: true, Explorer: m.showExplorer, Agent: m.showAgent, Maximized: m.maximized, Order: m.expOrder}
 	u.Tab = map[rightTab]string{tabChat: "agent", tabComments: "comments"}[m.tab]
 	u.Focus = map[pane]string{paneExplorer: "explore", paneStream: "diff", paneAgent: "agent"}[m.focus]
-	u.View = map[viewKind]string{viewSummary: "summary", viewStream: "diff"}[m.view]
+	u.View = map[viewKind]string{viewSummary: "summary", viewStream: "diff", viewCommits: "commits"}[m.view]
 	for k, v := range m.collapsed {
 		if v {
 			u.Collapsed = append(u.Collapsed, k)
@@ -227,12 +270,15 @@ func (m *reviewModel) restoreUI() {
 	}
 	m.uiRestored = true
 	m.showExplorer, m.showAgent, m.maximized = u.Explorer, u.Agent, u.Maximized
+	m.expOrder = u.Order
 	if u.Tab == "comments" {
 		m.tab = tabComments
 	}
 	switch u.View {
 	case "summary":
 		m.view = viewSummary
+	case "commits":
+		m.view = viewCommits
 	case "diff":
 		m.view = viewStream
 	}
@@ -255,13 +301,13 @@ func (m *reviewModel) restoreUI() {
 func (m *reviewModel) init(isNew bool) tea.Cmd {
 	m.prStatus = m.sess.LoadStatus() // the last known status, until GitHub answers
 	cmds := []tea.Cmd{m.fetchObjects(), m.checkHead(), headTicker()}
-	if isNew && m.sess.OpeningReview {
-		m.startOpening()
-	} else if n := m.interruptedCount(); n > 0 {
+	// New sessions get the Summary in the background instead of the chat's
+	// old opening review, so the chat starts empty.
+	if n := m.interruptedCount(); n > 0 {
 		m.flash(fmt.Sprintf("picking up %s left unfinished when peak closed", plural(n, "message", "messages")))
 	}
 	m.save()
-	cmds = append(cmds, m.pump(), m.ensureTick(), m.toastCmd())
+	cmds = append(cmds, m.pump(), m.ensureTick(), m.toastCmd(), m.sinceCmds(), m.loadCommits(), m.loadLastReview(), m.assistPump(), m.loadThreads())
 	return tea.Batch(cmds...)
 }
 
@@ -269,10 +315,25 @@ func (m *reviewModel) init(isNew bool) tea.Cmd {
 
 func (m *reviewModel) save() {
 	m.updateProgress()
+	m.sess.SeenHead = m.sess.HeadSHA
 	m.sess.UI = m.uiState()
-	if err := m.sess.Save(); err != nil {
+	if err := m.sess.Save(); err != nil && !m.lostSession(err) {
 		m.flashErr("save failed: " + err.Error())
 	}
+}
+
+// lostSession: the session was deleted, or opened in another window,
+// since this one opened it. From then on nothing here is saved and Assist
+// stops; a notice says so until you leave.
+func (m *reviewModel) lostSession(err error) bool {
+	if !errors.Is(err, session.ErrDeleted) && !errors.Is(err, session.ErrTaken) {
+		return false
+	}
+	if m.gone == "" {
+		m.gone = err.Error() + " · changes here aren't saved · " + m.keys.key(aSessions) + " back to the list"
+		m.assistStop()
+	}
+	return true
 }
 
 func (m *reviewModel) flash(s string) {
@@ -285,7 +346,7 @@ func (m *reviewModel) flashErr(s string) {
 
 // invalidate rebuilds every derived structure.
 func (m *reviewModel) invalidate() {
-	m.hunkCache = map[int][]diff.Hunk{}
+	m.hunkCache = map[int]hunkEntry{}
 	m.pairCache = map[[2]int][]diff.Pair{}
 	m.recompute()
 	m.buildExplorer()
@@ -477,14 +538,22 @@ func (m *reviewModel) setStates(idx []int, state string) {
 	if cf >= 0 {
 		oldSec = m.sectionOf(cf)
 	}
-	expRow := m.expCursor
+	expNext := m.expNextAfter(affected)
 	off, screenOff := 0, m.cursor-m.top
 	if cf >= 0 {
 		off = m.cursor - m.rowOfFile(cf)
 	}
 	for _, i := range idx {
 		f := m.files[i]
+		if state == session.Watch && m.sess.State(f.Path()) == session.Watch {
+			continue // already watched (e.g. w on a folder): keep its watch point
+		}
 		m.sess.SetState(f.Path(), state, f.Hash())
+		delete(m.sess.FullDiff, f.Path()) // a new watch (or none) starts in since watched
+		if state == session.Watch {
+			m.sess.Files[f.Path()].WatchSHA = m.sess.HeadSHA // the watch point
+			m.keepWanted = true
+		}
 	}
 	m.recompute()
 	m.buildExplorer()
@@ -496,28 +565,32 @@ func (m *reviewModel) setStates(idx []int, state string) {
 	if target >= 0 {
 		if r := m.rowOfFile(target); r >= 0 {
 			if target != cf {
-				m.cursor, m.top = r, r
+				// The next file slides up into the moved one's place on
+				// screen (its header's row, or the top if it was above).
+				m.cursor = r
+				m.top = r - max(screenOff-off, 0)
 			} else {
 				// Same file: keep the same line at the same place on screen.
 				m.cursor = clamp(r+off, 0, len(m.rows)-1)
 				m.top = max(m.cursor-screenOff, 0)
 			}
-			m.ensureVisible()
+			m.keepInView()
 		}
 	}
 	if m.focus == paneExplorer {
-		// Stay on the same explorer row: it now shows the next item.
-		m.expCursor = clamp(expRow, 0, max(len(m.erows)-1, 0))
+		// Go on to the item that came after the moved one, in the same
+		// section, the way the Diff goes on to the next file.
+		m.placeExp(expNext)
 	} else {
 		m.syncExplorer()
 	}
 	m.save()
 }
 
-// reviewStep is one press of r, so u can put it back.
+// reviewStep is one press of r / w / W, so u can put it back.
 type reviewStep struct {
-	prev                   map[string]string // path → state before
-	updated                map[string]bool   // paths that had the ↻ updated tag
+	prev                   map[string]*session.FileState // path → state before (nil: unreviewed)
+	updated                map[string]bool               // paths that had the ↻ updated tag
 	cursor, top, expCursor int
 }
 
@@ -535,7 +608,13 @@ func (m *reviewModel) undoReview() {
 	n := 0
 	for _, f := range m.files {
 		if prev, ok := st.prev[f.Path()]; ok {
-			m.sess.SetState(f.Path(), prev, f.Hash())
+			if prev == nil {
+				m.sess.SetState(f.Path(), session.Unreviewed, f.Hash())
+			} else {
+				cp := *prev // the state, its fingerprint and watch point as they were
+				m.sess.Files[f.Path()] = &cp
+				delete(m.sess.Updated, f.Path())
+			}
 			if st.updated[f.Path()] {
 				if m.sess.Updated == nil {
 					m.sess.Updated = map[string]bool{}
@@ -560,22 +639,32 @@ func (m *reviewModel) undoReview() {
 	m.flash(fmt.Sprintf("undone · %s back as they were", plural(n, "file", "files")))
 }
 
-// toggleState sets state on files, or clears it when all already have it.
-func (m *reviewModel) toggleState(idx []int, state string) {
-	if len(idx) > 0 {
-		st := reviewStep{prev: map[string]string{}, updated: map[string]bool{}, cursor: m.cursor, top: m.top, expCursor: m.expCursor}
-		for _, i := range idx {
-			p := m.files[i].Path()
-			st.prev[p] = m.sess.State(p)
-			if m.sess.Updated[p] {
-				st.updated[p] = true
-			}
+// pushUndo remembers the files' states before a change, for u.
+func (m *reviewModel) pushUndo(idx []int) {
+	if len(idx) == 0 {
+		return
+	}
+	st := reviewStep{prev: map[string]*session.FileState{}, updated: map[string]bool{}, cursor: m.cursor, top: m.top, expCursor: m.expCursor}
+	for _, i := range idx {
+		p := m.files[i].Path()
+		st.prev[p] = nil
+		if fs, ok := m.sess.Files[p]; ok && m.sess.State(p) != session.Unreviewed {
+			cp := *fs
+			st.prev[p] = &cp
 		}
-		m.reviewUndo = append(m.reviewUndo, st)
-		if len(m.reviewUndo) > maxUndo {
-			m.reviewUndo = m.reviewUndo[1:]
+		if m.sess.Updated[p] {
+			st.updated[p] = true
 		}
 	}
+	m.reviewUndo = append(m.reviewUndo, st)
+	if len(m.reviewUndo) > maxUndo {
+		m.reviewUndo = m.reviewUndo[1:]
+	}
+}
+
+// toggleState sets state on files, or clears it when all already have it.
+func (m *reviewModel) toggleState(idx []int, state string) {
+	m.pushUndo(idx)
 	all := len(idx) > 0
 	for _, i := range idx {
 		if m.sess.State(m.files[i].Path()) != state {
@@ -815,34 +904,6 @@ func (m *reviewModel) loadContent(f *diff.File) tea.Cmd {
 	}
 }
 
-func (m *reviewModel) expandHunk() tea.Cmd {
-	if m.cursor >= len(m.rows) {
-		return nil
-	}
-	r := m.rows[m.cursor]
-	if r.file < 0 || (r.kind != rHunk && r.kind != rLine && r.kind != rPair) {
-		m.flash("move onto a hunk to expand its context")
-		return nil
-	}
-	f := m.files[r.file]
-	if m.expand[f.Path()] == nil {
-		m.expand[f.Path()] = map[int]int{}
-	}
-	m.expand[f.Path()][r.hunk] += 10
-	delete(m.hunkCache, r.file)
-	for k := range m.pairCache {
-		if k[0] == r.file {
-			delete(m.pairCache, k)
-		}
-	}
-	if _, ok := m.contentFor(f); !ok {
-		m.flash("loading file…")
-		return m.loadContent(f)
-	}
-	m.buildRows()
-	return nil
-}
-
 // --- background git / GitHub work ---
 
 type objectsMsg struct{ err error }
@@ -1002,18 +1063,42 @@ func (m *reviewModel) applyRefresh(msg refreshMsg) tea.Cmd {
 	}
 	sortStrings(changed)
 
-	// Reviewed and Watch files that changed go back to To review, tagged
-	// ↻ updated until marked again.
-	reset := 0
+	// Reviewed files that changed go back to To review, tagged ↻ updated
+	// until marked again. Watch files that changed stay in Watch, tagged,
+	// showing what changed since you watched them.
+	reset, watchChanged, watchGone := 0, 0, 0
 	for p := range s.Updated {
 		if byPath[p] == nil {
 			delete(s.Updated, p)
 		}
 	}
+	for p := range s.FullDiff {
+		if byPath[p] == nil {
+			delete(s.FullDiff, p)
+		}
+	}
 	for p, fs := range s.Files {
 		nf := byPath[p]
 		if nf == nil {
+			if fs.State == session.Watch {
+				watchGone++
+			}
 			delete(s.Files, p)
+			continue
+		}
+		if fs.State == session.Watch && fs.PatchHash != "" {
+			if fs.PatchHash == nf.Hash() {
+				delete(s.Updated, p) // back to how it was when watched
+				continue
+			}
+			if !s.Updated[p] {
+				watchChanged++
+				delete(s.Folded, p) // open it: there's something new to see
+			}
+			if s.Updated == nil {
+				s.Updated = map[string]bool{}
+			}
+			s.Updated[p] = true
 			continue
 		}
 		if fs.PatchHash != "" && fs.PatchHash != nf.Hash() {
@@ -1088,7 +1173,13 @@ func (m *reviewModel) applyRefresh(msg refreshMsg) tea.Cmd {
 	}
 
 	m.newHead = ""
-	m.expand = map[string]map[int]int{}
+	if s.Range != nil {
+		// "Since" now runs to the new head; the new commits may not be
+		// fetched yet, so the range waits for them if it has to.
+		m.objectsOK = false
+		m.loadRange()
+	}
+	m.expand = map[string]map[int]grow{}
 	m.boxCache = map[string][]string{}
 	m.content = map[string][]string{}
 	m.invalidate()
@@ -1097,6 +1188,12 @@ func (m *reviewModel) applyRefresh(msg refreshMsg) tea.Cmd {
 	parts := []string{fmt.Sprintf("refreshed · %s changed", plural(len(changed), "file", "files"))}
 	if reset > 0 {
 		parts = append(parts, fmt.Sprintf("%d back to To review (↻ updated)", reset))
+	}
+	if watchChanged > 0 {
+		parts = append(parts, fmt.Sprintf("%s changed since you watched (↻, still in Watch)", plural(watchChanged, "watched file", "watched files")))
+	}
+	if watchGone > 0 {
+		parts = append(parts, fmt.Sprintf("%s no longer in the PR", plural(watchGone, "watched file", "watched files")))
 	}
 	if moved > 0 {
 		parts = append(parts, fmt.Sprintf("%s moved with its code", plural(moved, "comment", "comments")))
@@ -1112,8 +1209,9 @@ func (m *reviewModel) applyRefresh(msg refreshMsg) tea.Cmd {
 	} else {
 		m.flash(strings.Join(parts, " · "))
 	}
-	// Download the new commits so expanding context and git show work.
-	return m.fetchObjects()
+	// Download the new commits so expanding context and git show work;
+	// remake the Summary of what changed.
+	return tea.Batch(m.fetchObjects(), m.assistRefresh())
 }
 
 func clearLineError(e string) string {
@@ -1128,7 +1226,7 @@ func clearLineError(e string) string {
 type tickMsg struct{}
 
 func (m *reviewModel) busy() bool {
-	return m.run != nil || m.refreshing || m.submitting
+	return m.run != nil || m.refreshing || m.submitting || (m.as != nil && m.as.running > 0)
 }
 
 func (m *reviewModel) ensureTick() tea.Cmd {
@@ -1148,6 +1246,8 @@ func (m *reviewModel) spinner() string { return spinFrames[m.spin%len(spinFrames
 func (m *reviewModel) update(msg tea.Msg) tea.Cmd {
 	var cmds []tea.Cmd
 	switch msg := msg.(type) {
+	case buddyTickMsg:
+		m.onBuddyTick(msg)
 	case tickMsg:
 		m.ticking = false
 		m.spin++
@@ -1163,11 +1263,30 @@ func (m *reviewModel) update(msg tea.Msg) tea.Cmd {
 			break
 		}
 		m.content[msg.key] = msg.lines
-		m.hunkCache = map[int][]diff.Hunk{}
+		m.hunkCache = map[int]hunkEntry{}
 		m.pairCache = map[[2]int][]diff.Pair{}
-		m.buildRows()
+		m.rebuildKeepingTop() // the lines you asked for appear; nothing else moves
+	case sinceMsg:
+		m.onSince(msg)
 	case objectsMsg:
 		m.objectsOK = msg.err == nil
+		if msg.err == nil {
+			m.keepWanted = true // the new head is here now
+			if m.rangePending {
+				m.loadRange()
+				m.invalidate()
+			}
+			m.commits, m.commitsErr = nil, nil
+			cmds = append(cmds, m.loadCommits())
+		}
+	case commitsMsg:
+		m.onCommits(msg)
+	case assistDoneMsg:
+		cmds = append(cmds, m.onAssistDone(msg))
+	case lastReviewMsg:
+		if msg.err == nil {
+			m.lastReview = msg.r
+		}
 		if msg.err != nil {
 			m.flashErr("could not prepare the PR's code (agent can still use the diff): " + firstLine(msg.err.Error()))
 		}
@@ -1183,10 +1302,17 @@ func (m *reviewModel) update(msg tea.Msg) tea.Cmd {
 			m.buildRows()
 		}
 	case refreshMsg:
-		cmds = append(cmds, m.applyRefresh(msg), m.checkHead())
+		cmds = append(cmds, m.applyRefresh(msg), m.checkHead(), m.loadThreads())
+	case threadsMsg:
+		if msg.err == nil {
+			m.applyThreads(msg.threads)
+		}
 	case submitMsg:
+		if !msg.notPosted {
+			m.lastReview = gh.LastReview{Commit: m.sess.HeadSHA, At: time.Now()} // the review just posted
+		}
 		m.onSubmitted(msg)
-		cmds = append(cmds, m.checkHead()) // an approval changes the review decision
+		cmds = append(cmds, m.checkHead(), m.loadThreads()) // an approval changes the review decision
 	case tea.KeyMsg:
 		// Keys only reach the focused pane, so a key means we have focus
 		// even if the terminal never sent a focus event.
@@ -1213,7 +1339,11 @@ func (m *reviewModel) update(msg tea.Msg) tea.Cmd {
 	case tea.BlurMsg:
 		m.blurred = true
 	}
-	cmds = append(cmds, m.pump(), m.ensureTick(), m.noticeCmd(), m.toastCmd())
+	cmds = append(cmds, m.pump(), m.ensureTick(), m.noticeCmd(), m.toastCmd(), m.sinceCmds())
+	if m.keepWanted {
+		m.keepWanted = false
+		cmds = append(cmds, m.keepWatchPoints())
+	}
 	return tea.Batch(cmds...)
 }
 
@@ -1245,6 +1375,8 @@ func (m *reviewModel) handleMouse(msg tea.MouseMsg) tea.Cmd {
 		default:
 			if m.view == viewSummary {
 				m.summaryTop = max(m.summaryTop+d, 0)
+			} else if m.view == viewCommits {
+				m.commitTop = max(m.commitTop+d, 0)
 			} else {
 				m.top = clamp(m.top+d, 0, max(len(m.rows)-m.streamH(), 0))
 				m.cursor = clamp(m.cursor, m.top, m.top+m.streamH()-1)
@@ -1304,12 +1436,19 @@ func (m *reviewModel) handleKey(msg tea.KeyMsg) tea.Cmd {
 	if m.typing {
 		return m.typingKey(msg)
 	}
+	if m.search.typing {
+		return m.searchKey(msg)
+	}
 	k := msg.String()
 	if cmd, ok := m.escToStop(k); ok {
 		return cmd
 	}
 	if m.view == viewSummary && m.focus == paneStream {
 		if cmd, ok := m.summaryKey(k); ok {
+			return cmd
+		}
+	} else if m.view == viewCommits && m.focus == paneStream {
+		if cmd, ok := m.commitsKey(k); ok {
 			return cmd
 		}
 	} else {
@@ -1377,12 +1516,23 @@ func (m *reviewModel) globalKey(k string) tea.Cmd {
 		return nil
 	case km.is(k, aHelp):
 		m.overlay = &helpOverlay{}
+	case m.focus == paneExplorer && (km.is(k, aStream) || km.is(k, aCommits) || km.is(k, aSummary)):
+		// In Explore the numbers are its own tabs: 1 folders, 2 review order.
+		if order := km.is(k, aCommits); !km.is(k, aSummary) && order != m.expOrder {
+			m.expOrder = order
+			m.invalidate()
+			m.syncExplorer()
+		}
 	case km.is(k, aSummary):
 		m.view = viewSummary
 		m.focus = paneStream
 	case km.is(k, aStream):
 		m.view = viewStream
 		m.focus = paneStream
+	case km.is(k, aCommits):
+		m.view = viewCommits
+		m.focus = paneStream
+		return m.loadCommits()
 	case km.is(k, aWiden):
 		switch {
 		case m.visual >= 0:
@@ -1390,9 +1540,11 @@ func (m *reviewModel) globalKey(k string) tea.Cmd {
 		case m.maximized:
 			m.maximized = false
 			m.buildRows()
-		case m.view == viewSummary:
+		case m.view == viewSummary, m.view == viewCommits:
 			m.view = viewStream
 		case m.widenScope():
+		case m.sess.Range != nil:
+			m.setRange(nil) // last step out: all changes again
 		}
 	case km.is(k, aLayout):
 		if m.split() {
@@ -1405,16 +1557,6 @@ func (m *reviewModel) globalKey(k string) tea.Cmd {
 		m.buildRows()
 		m.save()
 		m.flash("layout: " + map[bool]string{true: "side by side", false: "unified"}[m.split()])
-	case km.is(k, aWrap):
-		m.sess.NoWrap = !m.sess.NoWrap
-		m.buildRows()
-		m.save()
-		m.flash("long lines: " + map[bool]string{true: "cut at the edge", false: "wrapped"}[m.sess.NoWrap])
-	case km.is(k, aHideReviewed):
-		m.sess.HideReviewed = !m.sess.HideReviewed
-		m.buildExplorer()
-		m.buildRows()
-		m.save()
 	case km.is(k, aFilters):
 		m.overlay = newFilterOverlay(m)
 	case km.is(k, aFiltersOff):
@@ -1471,7 +1613,12 @@ func (m *reviewModel) globalKey(k string) tea.Cmd {
 	case km.is(k, aLeft):
 		m.movePane(-1, false)
 	case km.is(k, aAsk):
-		m.overlay = newAskOverlay(m)
+		o := newAskOverlay(m)
+		m.overlay = o
+		if o.dir != "" {
+			return m.assistWantDir(o.dir) // its files' notes first, then its summary
+		}
+		return m.assistWant(o.path) // its Summary first, if it isn't made yet
 	case km.is(k, aChatInput):
 		return m.startTyping()
 	case km.is(k, aToComment):
@@ -1510,7 +1657,7 @@ func (m *reviewModel) streamKey(k string) (tea.Cmd, bool) {
 	// On a comment in the diff, y approves it and d dismisses it, as in
 	// Staged Comments (elsewhere y copies the path and d switches layout).
 	if m.cursor < len(m.rows) && m.rows[m.cursor].kind == rComment && (km.is(k, aApprove) || km.is(k, aDismiss)) {
-		if c := m.sess.Comment(m.rows[m.cursor].cid); c != nil {
+		if c := m.comment(m.rows[m.cursor].cid); c != nil {
 			if km.is(k, aApprove) {
 				m.approveComment(c)
 			} else {
@@ -1519,7 +1666,43 @@ func (m *reviewModel) streamKey(k string) (tea.Cmd, bool) {
 			return nil, true
 		}
 	}
+	// n on a comment with a rewrite waiting drops the rewrite, as in Staged
+	// Comments (elsewhere n is the next search match).
+	if c := m.cursorComment(); c != nil && c.Proposed != "" && km.is(k, aReject) {
+		c.Proposed = ""
+		m.afterCommentsChanged()
+		m.flash("rewrite rejected")
+		return nil, true
+	}
+	// R on a comment in the diff asks the agent to rewrite it, as in Staged
+	// Comments (elsewhere R refreshes the PR).
+	if m.cursor < len(m.rows) && m.rows[m.cursor].kind == rComment && km.is(k, aRewrite) {
+		if c := m.comment(m.rows[m.cursor].cid); c != nil {
+			if c.Status == session.CPosted {
+				m.flashErr("already posted")
+			} else {
+				m.askRewrite(c)
+			}
+			return nil, true
+		}
+	}
+	// While a search is on, n / N go through its matches and esc ends it.
+	if m.search.query != "" && m.visual < 0 {
+		switch {
+		case km.is(k, aNextMatch):
+			m.jumpMatch(1)
+			return nil, true
+		case km.is(k, aPrevMatch):
+			m.jumpMatch(-1)
+			return nil, true
+		case km.is(k, aWiden):
+			m.setSearch("")
+			return nil, true
+		}
+	}
 	switch {
+	case km.is(k, aSearch):
+		m.startSearch(paneStream)
 	case km.is(k, aDown):
 		m.moveCursor(1)
 	case km.is(k, aUp):
@@ -1560,11 +1743,15 @@ func (m *reviewModel) streamKey(k string) (tea.Cmd, bool) {
 				m.save()
 			} else if r.file >= 0 && (km.is(k, aFold) || r.kind == rFile) {
 				fi := r.file
+				// The header stays where you saw it: in place, or at the top
+				// when it was pinned there (scrolled into the file).
+				hdrOff := max(m.rowOfFile(fi)-m.top, 0)
 				m.sess.Folded[m.files[fi].Path()] = !m.folded(fi)
 				m.buildRows()
 				if rr := m.rowOfFile(fi); rr >= 0 {
 					m.cursor = rr
-					m.ensureVisible()
+					m.top = rr - hdrOff
+					m.keepInView()
 				}
 				m.save()
 			} else if r.kind == rComment {
@@ -1578,6 +1765,12 @@ func (m *reviewModel) streamKey(k string) (tea.Cmd, bool) {
 	case km.is(k, aWatch):
 		idx, _ := m.targetFiles()
 		m.toggleState(idx, session.Watch)
+	case km.is(k, aRewatch):
+		idx, _ := m.targetFiles()
+		m.rewatch(idx)
+	case km.is(k, aToggleView):
+		idx, _ := m.targetFiles()
+		m.toggleView(idx)
 	case km.is(k, aUndoReview):
 		m.undoReview()
 	case km.is(k, aFocus):
@@ -1587,26 +1780,22 @@ func (m *reviewModel) streamKey(k string) (tea.Cmd, bool) {
 	case km.is(k, aExpand):
 		// On a comment in the diff, e edits it; elsewhere it expands context.
 		if m.cursor < len(m.rows) && m.rows[m.cursor].kind == rComment {
-			if c := m.sess.Comment(m.rows[m.cursor].cid); c != nil {
+			if c := m.comment(m.rows[m.cursor].cid); c != nil {
 				m.editComment(c)
+				return nil, true
+			}
+		}
+		if fi := m.cursorFile(); fi >= 0 {
+			if k, _ := m.since(fi); k == sinceReady {
+				m.flash("expanding context works in the full diff (" + km.key(aToggleView) + ")")
 				return nil, true
 			}
 		}
 		return m.expandHunk(), true
 	case km.is(k, aCopyPath):
-		if fi := m.cursorFile(); fi >= 0 {
-			f := m.files[fi]
-			m.copy(m.checkoutPath(f.Path(), f.Status == diff.Deleted), f.Path())
-		}
+		m.copyRelPath()
 	case km.is(k, aCopyPathLine):
-		if fi := m.cursorFile(); fi >= 0 {
-			f := m.files[fi]
-			p, label := m.checkoutPath(f.Path(), f.Status == diff.Deleted), f.Path()
-			if _, line, ok := m.target(m.rows[m.cursor]); ok {
-				p, label = fmt.Sprintf("%s:%d", p, line), fmt.Sprintf("%s:%d", label, line)
-			}
-			m.copy(p, label)
-		}
+		m.openCopyMenu()
 	case km.is(k, aVisual):
 		if m.visual >= 0 {
 			m.visual = -1
@@ -1628,6 +1817,10 @@ func (m *reviewModel) newComment() {
 		return
 	}
 	r := m.rows[m.cursor]
+	if why := m.sinceBlocks(r); why != "" {
+		m.flashErr(why)
+		return
+	}
 	side, line, ok := m.target(r)
 	if !ok {
 		m.flashErr("move onto a changed or context line to comment")
@@ -1642,6 +1835,10 @@ func (m *reviewModel) newComment() {
 		ra, rb := m.rows[a], m.rows[b]
 		if ra.file != r.file || rb.file != r.file {
 			m.flashErr("a comment range must stay inside one file")
+			return
+		}
+		if why := m.sinceBlocks(ra); why != "" {
+			m.flashErr(why)
 			return
 		}
 		s1, l1, ok1 := m.target(ra)
@@ -1716,6 +1913,10 @@ func (m *reviewModel) explorerSelect() tea.Cmd {
 func (m *reviewModel) explorerKey(k string) (tea.Cmd, bool) {
 	km := m.keys
 	switch {
+	case km.is(k, aSearch):
+		m.startSearch(paneExplorer)
+	case km.is(k, aWiden) && m.expFilter != "":
+		m.setFilter("")
 	case km.is(k, aDown):
 		m.expCursor = clamp(m.expCursor+1, 0, len(m.erows)-1)
 	case km.is(k, aUp):
@@ -1740,6 +1941,12 @@ func (m *reviewModel) explorerKey(k string) (tea.Cmd, bool) {
 	case km.is(k, aWatch):
 		idx, _ := m.targetFiles()
 		m.toggleState(idx, session.Watch)
+	case km.is(k, aRewatch):
+		idx, _ := m.targetFiles()
+		m.rewatch(idx)
+	case km.is(k, aToggleView):
+		idx, _ := m.targetFiles()
+		m.toggleView(idx)
 	case km.is(k, aUndoReview):
 		m.undoReview()
 	case km.is(k, aFocus):
@@ -1753,12 +1960,10 @@ func (m *reviewModel) explorerKey(k string) (tea.Cmd, bool) {
 			}
 			m.focus = paneExplorer
 		}
-	case km.is(k, aCopyPath), km.is(k, aCopyPathLine):
-		_, label := m.targetFiles()
-		if label != "" {
-			rel := strings.TrimSuffix(label, "/")
-			m.copy(m.checkoutPath(rel, false), rel)
-		}
+	case km.is(k, aCopyPath):
+		m.copyRelPath()
+	case km.is(k, aCopyPathLine):
+		m.openCopyMenu()
 	default:
 		return nil, false
 	}
@@ -1781,7 +1986,7 @@ func (m *reviewModel) viewLines() []string {
 	var cols [][]string
 	if w := m.explorerW(); w > 0 {
 		focused := m.focus == paneExplorer && !m.blurred
-		title := keyTitle("Explore", m.keys.key(aToggleExpl), focused)
+		title := m.exploreTitle(focused)
 		if sc := m.sess.Scope(); sc.Kind != "pr" {
 			title += keyTitle(" · "+sc.Label(), "", focused)
 		}
@@ -1792,8 +1997,11 @@ func (m *reviewModel) viewLines() []string {
 		var title string
 		var lines []string
 		if m.view == viewSummary {
-			title = m.diffTitle("Summary", focused)
+			title = m.pageTitle(focused, "")
 			lines = m.renderSummary(w-2, bh-2)
+		} else if m.view == viewCommits {
+			title = m.pageTitle(focused, "")
+			lines = m.renderCommits(w-2, bh-2)
 		} else {
 			title = m.streamTitle(focused)
 			lines = m.renderStream(w-2, bh-2)
@@ -1840,11 +2048,64 @@ func short(sha string) string {
 }
 
 func (m *reviewModel) streamTitle(focused bool) string {
-	mode := "unified"
-	if m.split() {
-		mode = "side by side"
+	return m.pageTitle(focused, "")
+}
+
+// exploreTitle is Explore's title: its two tabs, Explore 1 │ Review order 2.
+func (m *reviewModel) exploreTitle(focused bool) string {
+	km := m.keys
+	on := sDim
+	if focused {
+		on = sAccentB
 	}
-	return m.diffTitle(mode, focused)
+	name := keyTitle("Explore", km.key(aToggleExpl), focused && !m.expOrder)
+	k1, k2 := sDim.Render(km.key(aStream)), sDim.Render(km.key(aCommits))
+	order := sDim.Render("Review order")
+	if m.expOrder {
+		order, k2 = on.Render("Review order"), on.Render(km.key(aCommits))
+	} else {
+		k1 = on.Render(km.key(aStream))
+	}
+	return name + " " + k1 + sDim.Render(" │ ") + order + " " + k2
+}
+
+// pageTitle is the center panel's title: its three pages as tabs, the one
+// shown bright, each with its key ("Diff 1 │ Commits 2 │ Assist Summary 3"), then
+// what the page shows. The Diff's tab names the chosen range.
+func (m *reviewModel) pageTitle(focused bool, what string) string {
+	km := m.keys
+	tabs := []struct {
+		name string
+		v    viewKind
+		a    Action
+	}{{"Diff", viewStream, aStream}, {"Commits", viewCommits, aCommits}, {"Assist Summary", viewSummary, aSummary}}
+	on := sDim
+	if focused {
+		on = sAccentB
+	}
+	var parts []string
+	for _, t := range tabs {
+		cur := t.v == m.view
+		var name string
+		if t.v == viewStream {
+			name = keyTitle("Diff", km.key(aFocusDiff), focused && cur) // D, as in Explore's E
+		} else if cur {
+			name = on.Render(t.name)
+		} else {
+			name = sDim.Render(t.name)
+		}
+		key := sDim.Render(km.key(t.a))
+		if cur {
+			key = on.Render(km.key(t.a)) // the same blue as its name
+		}
+		name += " " + key
+		parts = append(parts, name)
+	}
+	title := strings.Join(parts, sDim.Render(" │ "))
+	if what != "" {
+		title += sDim.Render(" · " + what)
+	}
+	return title
 }
 
 // diffTitle is the center panel's title: "Diff" with its key (D)
@@ -1854,7 +2115,7 @@ func (m *reviewModel) diffTitle(what string, focused bool) string {
 }
 
 func (m *reviewModel) breadcrumb() string {
-	parts := []string{sAccentB.Render("PR")}
+	var parts []string // where you are, past the whole PR: the scopes (the tab says which page)
 	for _, sc := range m.sess.Scopes {
 		p := sc.Path
 		if sc.Kind == "dir" {
@@ -1862,14 +2123,16 @@ func (m *reviewModel) breadcrumb() string {
 		}
 		parts = append(parts, sFg.Render(p))
 	}
-	if m.view == viewSummary {
-		parts = append(parts, sAccent2.Render("summary"))
-	}
 	return strings.Join(parts, sDim.Render(" › "))
 }
 
 func (m *reviewModel) renderHeader() []string {
 	s := m.data.stats
+	// The buddy and peak's version take the right end of the first four rows.
+	W := m.width
+	if m.buddyOn() {
+		W -= buddyColW() + 1
+	}
 	// repo #N is a terminal hyperlink (cmd/ctrl-click) to the PR; o opens it too.
 	title := ansi.SetHyperlink(m.prURL()) + sBold.Render(fmt.Sprintf("%s #%d", m.sess.Repo, m.sess.Number)) + ansi.ResetHyperlink()
 	if st := m.prStatus; st != nil {
@@ -1884,20 +2147,29 @@ func (m *reviewModel) renderHeader() []string {
 			title += sDim.Render(" · ") + sRed.Render("changes requested")
 		}
 	}
+	if note := m.assistNote(); note != "" {
+		title += "  " + note
+	}
 	title += "  " + sKey.Render(m.keys.key(aOpenPR)) + sDim.Render(" open in browser ↗")
 	right := m.breadcrumb()
-	gap := m.width - width(title) - width(right) - 2
+	if !m.buddyOn() { // without the buddy its label goes here
+		if right != "" {
+			right += sDim.Render("  ·  ")
+		}
+		right += buddyLabel()
+	}
+	gap := W - width(title) - width(right) - 2
 	line1 := " " + title
 	if gap > 1 {
 		line1 += strings.Repeat(" ", gap) + right + " "
 	} else {
-		line1 = " " + trunc(title, m.width-width(right)-4) + "  " + right
+		line1 = " " + trunc(title, W-width(right)-4) + "  " + right
 	}
 	row := func(label string, st stat, extra string) string {
 		l := fmt.Sprintf(" %-10s %5s files  ", label, num(st.files))
 		add := sGreen.Render(fmt.Sprintf("%8s", "+"+num(st.add)))
 		del := sRed.Render(fmt.Sprintf("%8s", "−"+num(st.del)))
-		return fit(sDim.Render(l)+add+del+"   "+extra, m.width)
+		return fit(sDim.Render(l)+add+del+"   "+extra, W)
 	}
 	hiddenN := s.all.files - s.filtered.files
 	filterNote := sDim.Render("no filters hiding files")
@@ -1922,13 +2194,76 @@ func (m *reviewModel) renderHeader() []string {
 	if sc := m.sess.Scope(); sc.Kind != "pr" {
 		scopeNote = sDim.Render("in " + sc.Label())
 	}
-	return []string{
-		fit(line1, m.width),
+	if r := m.rangeHeadline(); r != "" {
+		if scopeNote != "" {
+			scopeNote += sDim.Render(" · ")
+		}
+		scopeNote += sYellow.Render("◆ " + r)
+		if len(m.sess.Scopes) == 0 { // with a scope, esc widens it first
+			scopeNote += sDim.Render("  ·  ") + sKey.Render(m.keys.key(aWiden)) + sDim.Render(" all changes")
+		}
+		if t := m.rangeTitle(); t != "" { // last: the first thing cut when narrow
+			scopeNote += sDim.Render("  ·  ") + sYellow.Render(t)
+		}
+	}
+	lines := []string{
+		fit(line1, W),
 		row("All", s.all, scopeNote),
 		row("Filtered", s.filtered, filterNote),
 		row("To review", s.toReview, ""),
 		row("Reviewed", s.reviewed, progress),
 	}
+	if m.buddyOn() {
+		col := m.buddyColumn()
+		for i := range lines {
+			if i < len(col) {
+				lines[i] += " " + col[i]
+			} else {
+				lines[i] = fit(lines[i], m.width)
+			}
+		}
+	}
+	return lines
+}
+
+// summaryHints are the Summary tab's keys for the row under the cursor.
+func (m *reviewModel) summaryHints() string {
+	km := m.keys
+	tail := km.hints(aStream, "diff", aCommits, "commits", aNextPane, "panel", aHelp, "help")
+	r, ok := m.sumSel()
+	if !ok {
+		return km.hints(km.pair(aScrollDown, aScrollUp), "scroll") + "  " + tail
+	}
+	switch r.kind {
+	case sumStep:
+		return km.hints(km.pair(aDown, aUp), "move", aSelect, "open / close") + "  " + tail
+	case sumFile:
+		return km.hints(km.pair(aDown, aUp), "move", aSelect, "open in the Diff") + "  " + tail
+	case sumMinorItem:
+		return km.hints(km.pair(aDown, aUp), "move", aSelect, "go to the line", aComment, "make it a comment") + "  " + tail
+	}
+	return km.hints(km.pair(aDown, aUp), "move", aSelect, "open") + "  " + tail
+}
+
+// assistNote is Assist's state on the title line: dim while it's
+// made, a warning when it failed.
+func (m *reviewModel) assistNote() string {
+	st := m.assistStatus()
+	switch {
+	case st == "":
+		return ""
+	case strings.HasPrefix(st, "Assist failed"), strings.HasPrefix(st, "Assist off"):
+		return sYellow.Render(st)
+	case strings.HasPrefix(st, "Assist ✓"):
+		return sAccent.Render("Assist ") + sGreen.Render("✓") + sDim.Render(strings.TrimPrefix(st, "Assist ✓"))
+	}
+	// running: "Assist · Notes ⠋", the stage plain, Assist and the spinner blue
+	if rest, ok := strings.CutPrefix(st, "Assist · "); ok {
+		if i := strings.LastIndex(rest, " "); i >= 0 {
+			return sAccent.Render("Assist") + sDim.Render(" · ") + sFg.Render(rest[:i]) + " " + sAccent.Render(rest[i+1:])
+		}
+	}
+	return sAccent.Render(st)
 }
 
 func (m *reviewModel) renderStatus() string {
@@ -2009,7 +2344,9 @@ func (m *reviewModel) placeToast(out []string) []string {
 	if len(out) == 0 {
 		return out
 	}
-	if m.toast != "" && time.Since(m.toastAt) <= toastFor {
+	if m.gone != "" { // stays until you leave the session
+		out = placeOver(out, []string{" " + sYellow.Render("! "+trunc(m.gone, max(m.width-8, 10))) + " "}, 2, len(out)-1)
+	} else if m.toast != "" && time.Since(m.toastAt) <= toastFor {
 		mark, st := "✓ ", sGreen
 		if m.toastErr {
 			mark, st = "✗ ", sErr
@@ -2048,20 +2385,51 @@ func (m *reviewModel) renderHints() string {
 	switch {
 	case m.overlay != nil:
 		h = ""
+	case m.search.typing && m.search.pane == paneStream:
+		h = sKey.Render("/") + m.search.input + sInsertCursor.Render("▏") + "   " +
+			km.hints("enter", "search", "esc", "cancel")
+	case m.search.typing && m.search.pane == paneExplorer:
+		h = sDim.Render("type to filter files  ") + km.hints("↑↓", "move", "enter", "open", "esc", "clear")
+	case m.view == viewCommits && m.focus == paneStream:
+		h = m.commitsHints()
 	case m.view == viewSummary && m.focus == paneStream:
-		h = km.hints(km.pair(aDown, aUp), "folder", aSelect, "focus folder", km.pair(aScrollDown, aScrollUp), "scroll",
-			aToComment, "findings → comments", aStream, "files", aNextPane, "panel", aHelp, "help")
+		h = m.summaryHints()
+	case m.focus == paneExplorer && m.expFilter != "":
+		h = sKey.Render("/") + m.expFilter + sDim.Render("  ") + km.hints(km.pair(aDown, aUp), "move", aSelect, "open", aSearch, "change filter", aWiden, "clear filter",
+			aReviewed, "reviewed", aWatch, "watch", aHelp, "help")
+	case m.focus == paneExplorer && m.inRangeView() && m.expCursor < len(m.erows) && m.erows[m.expCursor].kind == eFile:
+		h = m.rangeHints(m.erows[m.expCursor].node.file) + "  " + km.hints(km.pair(aDown, aUp), "move", aSelect, "open", aReviewed, "reviewed", aWatch, "watch",
+			aUndoReview, "undo", aSearch, "filter", aNextPane, "panel", aHelp, "help")
+	case m.focus == paneExplorer && m.exploreWatchHints() != "":
+		h = m.exploreWatchHints() + "  " + km.hints(km.pair(aDown, aUp), "move", aSelect, "open", aWatch, "unwatch", aReviewed, "reviewed",
+			aUndoReview, "undo", aSearch, "filter", aNextPane, "panel", aHelp, "help")
 	case m.focus == paneExplorer:
-		h = km.hints(km.pair(aDown, aUp), "move", aSelect, "open", aFoldDir, "fold", aFoldAll, "fold all",
-			aFocus, "focus", aReviewed, "reviewed", aWatch, "watch", aUndoReview, "undo", aCopyPath, "copy path", aHideReviewed, "reviewed section", aFiltersOff, "filters on/off", aNextPane, "panel", aHelp, "help")
+		h = km.hints(km.pair(aDown, aUp), "move", aSelect, "open", aSearch, "filter", aFoldDir, "fold", aFoldAll, "fold all",
+			aFocus, "focus", aReviewed, "reviewed", aWatch, "watch", aUndoReview, "undo", aCopyPath, "copy path", aFiltersOff, "filters on/off", aNextPane, "panel", aHelp, "help")
 	case m.focus == paneStream:
 		if m.visual >= 0 {
 			h = km.hints(km.pair(aDown, aUp), "extend", aComment, "comment on range", aAsk, "ask about range", aWiden, "cancel")
+		} else if c := m.cursorComment(); c != nil && (c.Status == cRemote || c.Status == session.CPosted) {
+			h = km.hints(aSelect, "open thread in Staged Comments", km.pair(aDown, aUp), "move", aSubmit, "submit review", aNextPane, "panel", aHelp, "help")
+		} else if c := m.cursorComment(); c != nil && c.Proposed != "" {
+			h = km.hints(aApprove, "accept rewrite", aReject, "reject rewrite", aExpand, "edit", aSelect, "open in Staged Comments", km.pair(aDown, aUp), "move", aNextPane, "panel", aHelp, "help")
 		} else if m.cursor < len(m.rows) && m.rows[m.cursor].kind == rComment {
-			h = km.hints(aApprove, "approve", aExpand, "edit", aDismiss, "dismiss", aSelect, "open in Staged Comments", km.pair(aDown, aUp), "move", aNextPane, "panel", aHelp, "help")
+			h = km.hints(aApprove, "approve", aExpand, "edit", aRewrite, "rewrite", aDismiss, "dismiss", aSelect, "open in Staged Comments", km.pair(aDown, aUp), "move", aSubmit, "submit review", aNextPane, "panel", aHelp, "help")
+		} else if m.search.query != "" {
+			h = sKey.Render("/") + m.search.query + " " + sYellow.Render(m.searchCount()) + "  " + km.hints(km.pair(aNextMatch, aPrevMatch), "match", aWiden, "clear search", "}/{", "hunk",
+				km.pair(aNextFile, aPrevFile), "file", aComment, "comment", aAsk, "ask", aSubmit, "submit review", aHelp, "help")
+		} else if e := m.expandHint(); e != "" {
+			h = e + "  " + km.hints(km.pair(aDown, aUp), "move", km.pair(aNextHunk, aPrevHunk), "hunk", km.pair(aNextFile, aPrevFile), "file",
+				aComment, "comment", aAsk, "ask", aSearch, "search", aSubmit, "submit review", aNextPane, "panel", aHelp, "help")
+		} else if fi := m.cursorFile(); fi >= 0 && m.inRangeView() {
+			h = m.rangeHints(fi) + "  " + km.hints(km.pair(aNextFile, aPrevFile), "file", aReviewed, "reviewed", aWatch, "watch", aUndoReview, "undo",
+				aComment, "comment", aAsk, "ask", aSearch, "search", aSubmit, "submit review", aNextPane, "panel", aHelp, "help")
+		} else if w := m.watchHints(); w != "" {
+			h = w + "  " + km.hints(km.pair(aNextFile, aPrevFile), "file", aReviewed, "reviewed", aWatch, "unwatch", aUndoReview, "undo",
+				aComment, "comment", aAsk, "ask", aSearch, "search", aSubmit, "submit review", aNextPane, "panel", aHelp, "help")
 		} else {
-			h = km.hints(km.pair(aNextFile, aPrevFile), "file", km.pair(aNextHunk, aPrevHunk), "hunk", aReviewed, "reviewed", aWatch, "watch", aUndoReview, "undo", aFold, "fold",
-				aFocus, "focus", aAsk, "ask", aComment, "comment", aVisual, "select", aCopyPath, "copy path", aLayout, "layout", aNextPane, "panel", aHelp, "help")
+			h = km.hints(km.pair(aNextFile, aPrevFile), "file", km.pair(aNextHunk, aPrevHunk), "hunk", aSearch, "search", aReviewed, "reviewed", aWatch, "watch", aUndoReview, "undo", aFold, "fold",
+				aFocus, "focus", aAsk, "ask", aComment, "comment", aVisual, "select", aCopyPath, "copy path", aLayout, "layout", aSubmit, "submit review", aNextPane, "panel", aHelp, "help")
 		}
 	case m.focus == paneAgent:
 		switch m.tab {
@@ -2071,7 +2439,7 @@ func (m *reviewModel) renderHints() string {
 				break
 			}
 			pairs := []any{km.pair(aDown, aUp), "message", km.pair(aScrollDown, aScrollUp), "scroll", aChatInput, "type", aAsk, "ask with @ref"}
-			if t := m.selectedTurn(); t != nil && t.Ref != nil && t.Ref.Kind == "file" {
+			if t := m.selectedTurn(); t != nil && t.Ref != nil && (t.Ref.Kind == "file" || t.Ref.Kind == "comment") {
 				pairs = append(pairs, aSelect, "show ref in diff")
 			}
 			pairs = append(pairs, aToComment, "→ comments", aCopyMessage, "copy")
@@ -2087,6 +2455,8 @@ func (m *reviewModel) renderHints() string {
 			pairs := []any{km.pair(aDown, aUp), "comment", aSelect, "show in diff", aApprove, "approve", aEdit, "edit", aRewrite, "rewrite"}
 			if c := m.selectedComment(); c != nil && c.Proposed != "" {
 				pairs = []any{km.pair(aDown, aUp), "comment", aApprove, "accept rewrite", aReject, "reject rewrite"}
+			} else if c != nil && (c.Status == cRemote || c.Status == session.CPosted) {
+				pairs = append(pairs[:4], aScrollDown, "read thread") // read-only
 			} else if c != nil && c.Status == session.CDismissed {
 				pairs = append(pairs[:4], aRestore, "restore")
 			} else {
@@ -2097,4 +2467,12 @@ func (m *reviewModel) renderHints() string {
 		}
 	}
 	return fit(" "+h, m.width)
+}
+
+// cursorComment is the comment under the Diff cursor, if any.
+func (m *reviewModel) cursorComment() *session.Comment {
+	if m.cursor < len(m.rows) && m.rows[m.cursor].kind == rComment {
+		return m.comment(m.rows[m.cursor].cid)
+	}
+	return nil
 }

@@ -40,6 +40,9 @@ type FileState struct {
 	State     string    `json:"state"`
 	PatchHash string    `json:"patch_hash"` // fingerprint when the state was set
 	UpdatedAt time.Time `json:"updated_at"`
+	// WatchSHA is the PR's head commit when the file was watched: in Watch
+	// its diff is from there to the latest ("since watched").
+	WatchSHA string `json:"watch_sha,omitempty"`
 }
 
 // Scope is what the reviewer is focused on.
@@ -80,11 +83,13 @@ type Filters struct {
 
 // Ref points the agent at what the reviewer is looking at.
 type Ref struct {
-	Kind  string `json:"kind"` // "pr", "dir", "file"
+	Kind  string `json:"kind"` // "pr", "dir", "file", "comment"
 	Path  string `json:"path,omitempty"`
 	Start int    `json:"start,omitempty"` // first line (0 = whole file)
 	End   int    `json:"end,omitempty"`   // last line
 	Side  string `json:"side,omitempty"`  // RIGHT (new) or LEFT (old)
+	// Comment is the review comment a "comment" ref is about (its id).
+	Comment string `json:"comment,omitempty"`
 }
 
 // Label renders the reference like "@src/auth/login.go:12-20".
@@ -105,6 +110,8 @@ func (r Ref) Label() string {
 			}
 		}
 		return l
+	case "comment":
+		return fmt.Sprintf("comment @%s:%d", r.Path, r.Start)
 	}
 	return "@PR"
 }
@@ -163,10 +170,13 @@ const (
 // Turn is one message from the reviewer and the agent's reply, in the
 // single review conversation.
 type Turn struct {
-	ID         string    `json:"id"`
-	Kind       string    `json:"kind"`
-	Ref        *Ref      `json:"ref,omitempty"`
-	Question   string    `json:"question"`
+	ID       string `json:"id"`
+	Kind     string `json:"kind"`
+	Ref      *Ref   `json:"ref,omitempty"`
+	Question string `json:"question"`
+	// Title names a quick ask ("How it works?"): the chat shows it instead
+	// of the prompt it sent.
+	Title      string    `json:"title,omitempty"`
 	Answer     string    `json:"answer"`
 	Status     string    `json:"status"`
 	Error      string    `json:"error,omitempty"`
@@ -211,19 +221,30 @@ type Session struct {
 	RepoAccess   bool   `json:"repo_access"`
 	// OpeningReview: on start, the agent writes a summary and runs
 	// review.md as the chat's first message.
-	OpeningReview bool      `json:"opening_review,omitempty"`
-	CreatedAt     time.Time `json:"created_at"`
-	LastOpened    time.Time `json:"last_opened"`
+	OpeningReview bool `json:"opening_review,omitempty"`
+	// AssistOff: no Summary in the background for this review (chosen when
+	// it was started). Older sessions have it off, so they get one.
+	AssistOff  bool      `json:"assist_off,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+	LastOpened time.Time `json:"last_opened"`
 
 	Files map[string]*FileState `json:"files"`
-	// Updated lists files that were in Watch or Reviewed and changed in a
-	// new push: they're back in To review, tagged until marked again.
-	Updated      map[string]bool `json:"updated,omitempty"`
+	// Updated lists files that changed in a new push since they were
+	// marked: Reviewed ones are back in To review, Watch ones stay in Watch
+	// (showing what changed since watched). Tagged until marked again.
+	Updated map[string]bool `json:"updated,omitempty"`
+	// FullDiff lists Watch files switched (t) to the full PR diff instead
+	// of the changes since watched.
+	FullDiff map[string]bool `json:"full_diff,omitempty"`
+	// SeenHead is the PR's head the last time this session was open: the
+	// Commits page marks the commits after it as new.
+	SeenHead string `json:"seen_head,omitempty"`
+	// Range is the commits chosen on the Commits page (nil: the whole PR).
+	Range        *Range          `json:"range,omitempty"`
 	Filters      Filters         `json:"filters"`
-	Scopes       []Scope         `json:"scopes"`  // focus stack, last is current
-	Layout       string          `json:"layout"`  // "", "split", "unified"
-	NoWrap       bool            `json:"no_wrap"` // cut long diff lines instead of wrapping them
-	Folded       map[string]bool `json:"folded"`  // explicit per-file fold overrides
+	Scopes       []Scope         `json:"scopes"` // focus stack, last is current
+	Layout       string          `json:"layout"` // "", "split", "unified"
+	Folded       map[string]bool `json:"folded"` // explicit per-file fold overrides
 	HideReviewed bool            `json:"hide_reviewed"`
 	CursorFile   string          `json:"cursor_file"`
 	UI           UI              `json:"ui"`
@@ -239,6 +260,11 @@ type Session struct {
 
 	dir string
 	mu  sync.Mutex
+	// saved: the folder was made (a first save, or loaded from disk); a
+	// later save never makes it again, so a deleted session stays deleted.
+	saved bool
+	lock  string // this window's lock token, once it holds the session
+	gone  error  // ErrDeleted or ErrTaken: nothing more is saved
 }
 
 // Scope returns the current focus scope.
@@ -374,6 +400,7 @@ type UI struct {
 	View      string   `json:"view,omitempty"`  // "summary" or "diff"
 	Maximized bool     `json:"maximized,omitempty"`
 	Collapsed []string `json:"collapsed,omitempty"` // folded folders in Explore
+	Order     bool     `json:"order,omitempty"`     // Explore shows the review order, not folders
 }
 
 // HeadDir is peak's own checkout of the PR branch, where the agent runs.
@@ -386,9 +413,13 @@ func (s *Session) BaseDir() string { return filepath.Join(s.dir, "base") }
 func (s *Session) Save() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.writable(); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(s.dir, 0o755); err != nil {
 		return err
 	}
+	s.saved = true
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
@@ -408,6 +439,9 @@ func (s *Session) Save() error {
 
 // SaveDiff caches the raw PR diff.
 func (s *Session) SaveDiff(diff string) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(s.dir, 0o755); err != nil {
 		return err
 	}
@@ -450,7 +484,7 @@ func Load(dir string) (*Session, error) {
 	if err := json.Unmarshal(data, s); err != nil {
 		return nil, err
 	}
-	s.dir = dir
+	s.dir, s.saved = dir, true
 	if s.Files == nil {
 		s.Files = map[string]*FileState{}
 	}
@@ -519,4 +553,31 @@ func Delete(s *Session) error {
 		return fmt.Errorf("refusing to delete %q", s.dir)
 	}
 	return os.RemoveAll(s.dir)
+}
+
+// Range is a way of looking at part of the PR: the changes from a commit
+// on (the commit and everything after it), only that commit's own changes,
+// or (After) the changes after it, not including it: "since your last
+// review".
+type Range struct {
+	Commit string `json:"commit"`
+	Parent string `json:"parent,omitempty"` // Commit's first parent
+	Only   bool   `json:"only,omitempty"`
+	After  bool   `json:"after,omitempty"`
+	Title  string `json:"title,omitempty"` // the commit's subject, for labels
+}
+
+// FromTo are the two commits the range compares, given the PR's head.
+func (r *Range) FromTo(head string) (string, string) {
+	parent := r.Parent
+	if parent == "" {
+		parent = r.Commit // no parent known: what comes after it
+	}
+	switch {
+	case r.Only:
+		return parent, r.Commit
+	case r.After:
+		return r.Commit, head
+	}
+	return parent, head
 }

@@ -84,7 +84,7 @@ func (m *reviewModel) retryTurn(t *session.Turn) tea.Cmd {
 			break
 		}
 	}
-	m.enqueue(t.Kind, t.Ref, t.Question, t.TargetID)
+	m.enqueue(t.Kind, t.Ref, t.Question, t.TargetID).Title = t.Title
 	if t.Kind == session.KRewrite {
 		if c := m.sess.Comment(t.TargetID); c != nil {
 			c.Rewriting = true
@@ -232,7 +232,7 @@ func (m *reviewModel) cancelTurn(t *session.Turn) {
 			}
 		}
 		m.chatSel = clamp(m.chatSel, 0, max(len(m.sess.Chat.Turns)-1, 0))
-		m.flashAgent("removed: " + trunc(firstLine(t.Question), 30))
+		m.flashAgent("removed: " + trunc(turnLabel(t), 30))
 		m.save()
 	}
 }
@@ -388,9 +388,28 @@ func (m *reviewModel) startOpening() {
 }
 
 func (m *reviewModel) ask(ref *session.Ref, question string) {
-	m.enqueue(session.KChat, ref, question, "")
+	m.askAs(ref, question, "")
+}
+
+// askQuick sends a quick ask: the chat shows its name, the agent gets the
+// whole prompt.
+func (m *reviewModel) askQuick(ref *session.Ref, title, prompt string) {
+	m.askAs(ref, prompt, title)
+}
+
+func (m *reviewModel) askAs(ref *session.Ref, question, title string) {
+	m.enqueue(session.KChat, ref, question, "").Title = title
 	m.showAgent, m.tab = true, tabChat
 	m.buildRows()
+}
+
+// turnLabel is how a message is named: a quick ask by its name, anything
+// else by its first line.
+func turnLabel(t *session.Turn) string {
+	if t.Title != "" {
+		return t.Title
+	}
+	return firstLine(t.Question)
 }
 
 // lastAnswer returns the most recent finished answer to a question.
@@ -424,7 +443,7 @@ func (m *reviewModel) answerToComments() {
 	}
 	label := "the opening review"
 	if src.Kind == session.KChat {
-		label = "“" + trunc(firstLine(src.Question), 60) + "”"
+		label = "“" + trunc(turnLabel(src), 60) + "”"
 	}
 	m.enqueue(session.KComments, nil, "Turn your answer to "+label+" into review comments", src.ID)
 	m.showAgent, m.tab = true, tabChat
@@ -444,6 +463,21 @@ func (m *reviewModel) copyLastMessage() {
 		return
 	}
 	m.copy(t.Answer, "agent message")
+}
+
+// askRewrite asks how the agent should change a comment, then asks it. The
+// new text waits on the comment for y (accept) or n (reject).
+func (m *reviewModel) askRewrite(c *session.Comment) {
+	if m.isRemote(c) {
+		return
+	}
+	id := c.ID
+	m.overlay = newInputOverlay("Rewrite comment", "How should the agent change it?", rewritePresets, func(m *reviewModel, s string) {
+		if cc := m.sess.Comment(id); cc != nil {
+			m.rewriteComment(cc, s)
+			m.flashAgent("agent is rewriting the comment…")
+		}
+	})
 }
 
 func (m *reviewModel) rewriteComment(c *session.Comment, instruction string) {

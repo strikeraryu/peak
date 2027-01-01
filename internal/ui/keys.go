@@ -11,14 +11,16 @@ const (
 	aHelp         Action = "help"
 	aSummary      Action = "summary"
 	aStream       Action = "all_files"
+	aCommits      Action = "commits"
+	aOnlyCommit   Action = "only_commit"
 	aFocus        Action = "focus"
 	aWiden        Action = "widen"
 	aLayout       Action = "diff_layout"
-	aWrap         Action = "wrap_lines"
 	aReviewed     Action = "reviewed"
 	aUndoReview   Action = "undo_reviewed"
 	aWatch        Action = "watch"
-	aHideReviewed Action = "toggle_reviewed_section"
+	aToggleView   Action = "toggle_view"
+	aRewatch      Action = "rewatch"
 	aAsk          Action = "ask"
 	aComments     Action = "comments"
 	aToggleAgent  Action = "toggle_agent_panel"
@@ -38,6 +40,9 @@ const (
 	aPageUp       Action = "page_up"
 	aTop          Action = "top"
 	aBottom       Action = "bottom"
+	aSearch       Action = "search"
+	aNextMatch    Action = "next_match"
+	aPrevMatch    Action = "prev_match"
 	aNextFile     Action = "next_file"
 	aPrevFile     Action = "prev_file"
 	aNextHunk     Action = "next_hunk"
@@ -80,13 +85,14 @@ type binding struct {
 }
 
 var defaultBindings = []binding{
-	{aSummary, []string{"1"}, "summary page", "View"},
-	{aStream, []string{"2"}, "all files stream", "View"},
+	{aStream, []string{"1"}, "the Diff page (in Explore: files by folder)", "View"},
+	{aCommits, []string{"2"}, "the Commits page: the changes since a commit, or one commit's (in Explore: files in review order)", "View"},
+	{aSummary, []string{"3"}, "the Assist Summary page", "View"},
+	{aOnlyCommit, []string{"s"}, "only this commit's changes (Commits page)", "View"},
 	{aFocus, []string{"f"}, "focus folder / file", "View"},
 	{aWiden, []string{"esc"}, "widen scope one level", "View"},
 	{aLayout, []string{"d"}, "unified / side-by-side", "View"},
-	{aWrap, []string{"W"}, "wrap long lines on / off", "View"},
-	{aHideReviewed, []string{"t"}, "show / hide Reviewed section", "View"},
+	{aToggleView, []string{"t"}, "switch a file between the full PR diff and what is new: since you watched it (Watch), or the chosen commits", "View"},
 	{aFilters, []string{"F"}, "noise filters (choose)", "View"},
 	{aFiltersOff, []string{"X"}, "filters on / off", "View"},
 	{aToggleExpl, []string{"E"}, "go to Explore (again: hide it)", "Panels"},
@@ -110,16 +116,20 @@ var defaultBindings = []binding{
 	{aPrevFile, []string{"["}, "previous file", "Move"},
 	{aNextHunk, []string{"n", "}"}, "next hunk", "Move"},
 	{aPrevHunk, []string{"N", "{"}, "previous hunk", "Move"},
+	{aSearch, []string{"/"}, "search: in the Diff, lines · in Explore, filter files", "Move"},
+	{aNextMatch, []string{"n"}, "next search match (Diff, while searching)", "Move"},
+	{aPrevMatch, []string{"N"}, "previous search match (Diff, while searching)", "Move"},
 	{aScrollDown, []string{"J", "ctrl+e"}, "scroll answer / detail down", "Move"},
 	{aScrollUp, []string{"K", "ctrl+y"}, "scroll answer / detail up", "Move"},
 	{aSelect, []string{"enter"}, "open / jump", "Move"},
 	{aReviewed, []string{"r"}, "mark reviewed (toggle)", "Review"},
 	{aWatch, []string{"w"}, "move to Watch: checked, expected to change (toggle)", "Review"},
+	{aRewatch, []string{"W"}, "re-watch from now: a Watch file's changes count from the latest commit", "Review"},
 	{aUndoReview, []string{"u"}, "undo the last r / w (again: the one before)", "Review"},
 	{aFold, []string{" "}, "fold / unfold file", "Review"},
-	{aExpand, []string{"e"}, "expand context around hunk", "Review"},
-	{aCopyPath, []string{"y"}, "copy file path", "Review"},
-	{aCopyPathLine, []string{"Y"}, "copy path:line", "Review"},
+	{aExpand, []string{"e"}, "show more code: on a ⋯ row, below it · on a hunk's @@ row, above it", "Review"},
+	{aCopyPath, []string{"y"}, "copy relative path", "Review"},
+	{aCopyPathLine, []string{"Y"}, "copy menu: path:line, checkout path, GitHub links, code", "Review"},
 	{aVisual, []string{"v"}, "select a line range", "Review"},
 	{aComment, []string{"m"}, "write a comment here", "Review"},
 	{aRefresh, []string{"R"}, "refresh PR (new commits)", "Review"},

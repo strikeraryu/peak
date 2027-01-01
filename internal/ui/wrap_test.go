@@ -59,15 +59,13 @@ func TestLongLinesWrap(t *testing.T) {
 			if !m.onCursorLine(wrapped[0]) {
 				t.Fatal("the whole wrapped line should be highlighted with the cursor")
 			}
-			// W turns wrapping off: one row per line, cut at the edge.
-			key(m, "W")
+			// wrap_lines = false in the config: one row per line, cut at the edge.
+			m.cfg.WrapLines = false
+			m.buildRows()
 			for _, r := range m.rows {
 				if r.wrap > 0 {
 					t.Fatal("with wrapping off there should be no extra rows")
 				}
-			}
-			if !m.sess.NoWrap {
-				t.Fatal("W should save the choice in the session")
 			}
 		})
 	}

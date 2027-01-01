@@ -28,6 +28,7 @@ const (
 	rComment
 	rNote
 	rBlank
+	rGap // ⋯ hidden lines below a hunk: e shows more
 )
 
 // srow is one rendered row of the stream. Only indexes are stored; the row
@@ -42,69 +43,103 @@ type srow struct {
 	cline int
 	text  string
 	wrap  int // 0: a line's first row; 1, 2 …: the rest of a wrapped line
+	// The line numbers on a code row (0: none on that side), and whether
+	// it was built in "since watched": they let the cursor find its line
+	// again after the rows change.
+	oldNo, newNo int
+	since        bool
 }
 
 // hunksFor returns the file's hunks with any expanded context applied.
 func (m *reviewModel) hunksFor(fi int) []diff.Hunk {
-	if h, ok := m.hunkCache[fi]; ok {
-		return h
+	k, sd := m.since(fi)
+	view := m.viewKey(fi, k)
+	if e, ok := m.hunkCache[fi]; ok && e.view == view {
+		return e.hunks
+	}
+	// The view changed (or nothing's cached): its pairs are stale too.
+	for key := range m.pairCache {
+		if key[0] == fi {
+			delete(m.pairCache, key)
+		}
 	}
 	f := m.files[fi]
 	hunks := f.Hunks
+	switch k {
+	case sinceReady:
+		m.hunkCache[fi] = hunkEntry{view, sd.file.Hunks} // no expanded context here
+		return sd.file.Hunks
+	case sinceSame, sinceLoading:
+		m.hunkCache[fi] = hunkEntry{view, nil}
+		return nil
+	}
 	exp := m.expand[f.Path()]
 	if len(exp) > 0 {
 		if lines, ok := m.contentFor(f); ok {
 			hunks = applyExpansion(f.Hunks, exp, lines)
 		}
 	}
-	m.hunkCache[fi] = hunks
+	m.hunkCache[fi] = hunkEntry{view, hunks}
 	return hunks
 }
 
+// hunkEntry is a file's hunks as last shown, and the view they're for.
+type hunkEntry struct {
+	view  string
+	hunks []diff.Hunk
+}
+
+// viewKey names what a file's hunks depend on: the full diff, or "since
+// watched" from which watch point to which head (and how far it's loaded).
+func (m *reviewModel) viewKey(fi int, k sinceKind) string {
+	if k == sinceOff || k == sinceFailed {
+		return "full"
+	}
+	from, to, _ := m.lens(fi)
+	return fmt.Sprintf("since %s %s %d", from, to, k)
+}
+
+// grow is how many hidden lines are shown above and below a hunk.
+type grow struct{ up, down int }
+
 // applyExpansion adds context lines (marked as extra) above and below hunks.
-// exp maps hunk index to the number of extra lines on each side.
-func applyExpansion(hunks []diff.Hunk, exp map[int]int, content []string) []diff.Hunk {
+// exp maps hunk index to how far each side is shown; the amounts never
+// overlap (expandHunk only asks for what's still hidden).
+func applyExpansion(hunks []diff.Hunk, exp map[int]grow, content []string) []diff.Hunk {
 	out := make([]diff.Hunk, len(hunks))
 	for i, h := range hunks {
-		n := exp[i]
+		g := exp[i]
 		nh := h
 		nh.Lines = append([]diff.Line(nil), h.Lines...)
-		if n > 0 {
+		if g.up > 0 {
 			offset := h.NewStart - h.OldStart
-			// Above: stop at the end of the previous hunk.
+			// Above: stop at what the previous hunk shows below it.
 			lo := 1
 			if i > 0 {
 				p := hunks[i-1]
-				lo = p.NewStart + p.NewCount + exp[i-1]
-			}
-			start := h.NewStart - n
-			if start < lo {
-				start = lo
+				lo = p.NewStart + p.NewCount + exp[i-1].down
 			}
 			var above []diff.Line
-			for ln := start; ln < h.NewStart; ln++ {
-				if ln-1 < len(content) && ln >= 1 {
+			for ln := max(h.NewStart-g.up, lo); ln < h.NewStart; ln++ {
+				if ln >= 1 && ln-1 < len(content) {
 					above = append(above, diff.Line{Kind: diff.Context, Text: content[ln-1], NewNo: ln, OldNo: ln - offset, Extra: true})
 				}
 			}
-			// Below: stop before the next hunk.
-			end := h.NewStart + h.NewCount - 1 + n
+			nh.Lines = append(above, nh.Lines...)
+		}
+		if g.down > 0 {
+			// Below: stop at what the next hunk shows above it.
 			hi := len(content)
 			if i+1 < len(hunks) {
-				hi = hunks[i+1].NewStart - 1
+				hi = hunks[i+1].NewStart - 1 - exp[i+1].up
 			}
-			if end > hi {
-				end = hi
-			}
+			end := min(h.NewStart+h.NewCount-1+g.down, hi)
 			endOffset := (h.NewStart + h.NewCount) - (h.OldStart + h.OldCount)
-			var below []diff.Line
 			for ln := h.NewStart + h.NewCount; ln <= end; ln++ {
-				if ln-1 < len(content) {
-					below = append(below, diff.Line{Kind: diff.Context, Text: content[ln-1], NewNo: ln, OldNo: ln - endOffset, Extra: true})
+				if ln >= 1 && ln-1 < len(content) {
+					nh.Lines = append(nh.Lines, diff.Line{Kind: diff.Context, Text: content[ln-1], NewNo: ln, OldNo: ln - endOffset, Extra: true})
 				}
 			}
-			nh.Lines = append(above, nh.Lines...)
-			nh.Lines = append(nh.Lines, below...)
 		}
 		out[i] = nh
 	}
@@ -140,7 +175,10 @@ func (m *reviewModel) folded(fi int) bool {
 		return v
 	}
 	switch m.sectionOf(fi) {
-	case secReviewed, secWatch:
+	case secWatch:
+		// Changed since watched, or in the chosen commits: open.
+		return m.cfg.FoldReviewed && !m.sess.Updated[p] && !m.inRangeView()
+	case secReviewed:
 		return m.cfg.FoldReviewed
 	case secHidden:
 		return true
@@ -154,19 +192,14 @@ func commentKey(path, side string, line int) string {
 
 // buildRows rebuilds the stream rows.
 func (m *reviewModel) buildRows() {
-	var curFile string
-	if m.cursor >= 0 && m.cursor < len(m.rows) {
-		r := m.rows[m.cursor]
-		if r.kind != rSection && r.file >= 0 {
-			curFile = m.files[r.file].Path()
-		}
-	}
+	anchor := m.takeAnchor()
 	split := m.split()
 	cw := m.streamW() - 2
 	// Index comments by location.
 	byLoc := map[string][]*session.Comment{}
-	for _, c := range m.sess.Comments {
-		if c.Active() {
+	all := append(append([]*session.Comment(nil), m.sess.Comments...), m.remote...)
+	for _, c := range all {
+		if c.Active() && m.closed(c) == "" { // resolved and outdated ones are in Staged Comments only
 			k := commentKey(c.Path, c.Side, c.Line)
 			byLoc[k] = append(byLoc[k], c)
 		}
@@ -208,7 +241,13 @@ func (m *reviewModel) buildRows() {
 				}
 			}
 			start := len(rows)
-			if f.Binary {
+			sk, _ := m.since(fi)
+			since := sk == sinceReady // left-side numbers are the watched version's
+			if note := m.sinceNote(fi); note != "" {
+				rows = append(rows, srow{kind: rNote, sec: s, file: fi, text: note})
+			} else if k, _ := m.since(fi); k == sinceReady {
+				// the since-watched hunks follow
+			} else if f.Binary {
 				rows = append(rows, srow{kind: rNote, sec: s, file: fi, text: "Binary file not shown."})
 			} else if len(f.Hunks) == 0 {
 				msg := "No content changes."
@@ -218,17 +257,27 @@ func (m *reviewModel) buildRows() {
 				rows = append(rows, srow{kind: rNote, sec: s, file: fi, text: msg})
 			}
 			hunks := m.hunksFor(fi)
+			gaps := m.gaps(fi) && len(hunks) == len(f.Hunks)
 			for hi := range hunks {
+				if hi > 0 && gaps && m.hiddenAbove(fi, hi) > 0 {
+					rows = append(rows, srow{kind: rGap, sec: s, file: fi, hunk: hi - 1})
+				}
 				rows = append(rows, srow{kind: rHunk, sec: s, file: fi, hunk: hi})
 				if split {
 					for pi, p := range m.pairsFor(fi, hi) {
-						r := srow{kind: rPair, sec: s, file: fi, hunk: hi, idx: pi}
+						r := srow{kind: rPair, sec: s, file: fi, hunk: hi, idx: pi, since: since}
+						if p.Left != nil {
+							r.oldNo = p.Left.OldNo
+						}
+						if p.Right != nil {
+							r.newNo = p.Right.NewNo
+						}
 						rows = append(rows, r)
 						for k := 1; k < m.wrapRows(r, cw); k++ {
 							r.wrap = k
 							rows = append(rows, r)
 						}
-						if p.Left != nil && p.Left.Kind == diff.Del {
+						if p.Left != nil && p.Left.Kind == diff.Del && !since {
 							addComments(f.Path(), "LEFT", p.Left.OldNo)
 						}
 						if p.Right != nil {
@@ -237,24 +286,35 @@ func (m *reviewModel) buildRows() {
 					}
 				} else {
 					for li, l := range hunks[hi].Lines {
-						r := srow{kind: rLine, sec: s, file: fi, hunk: hi, idx: li}
+						r := srow{kind: rLine, sec: s, file: fi, hunk: hi, idx: li, since: since}
+						if l.Kind != diff.Add {
+							r.oldNo = l.OldNo
+						}
+						if l.Kind != diff.Del {
+							r.newNo = l.NewNo
+						}
 						rows = append(rows, r)
 						for k := 1; k < m.wrapRows(r, cw); k++ {
 							r.wrap = k
 							rows = append(rows, r)
 						}
 						if l.Kind == diff.Del {
-							addComments(f.Path(), "LEFT", l.OldNo)
+							if !since { // removed lines here are the watched version, not the base's
+								addComments(f.Path(), "LEFT", l.OldNo)
+							}
 						} else {
 							addComments(f.Path(), "RIGHT", l.NewNo)
 						}
 					}
 				}
 			}
+			if gaps && len(hunks) > 0 && m.hiddenBelow(fi, len(hunks)-1) != 0 {
+				rows = append(rows, srow{kind: rGap, sec: s, file: fi, hunk: len(hunks) - 1})
+			}
 			// Comments whose line is not in the diff go right under the header.
 			var unplaced []srow
-			for _, c := range m.sess.Comments {
-				if c.Active() && c.Path == f.Path() && !placed[c.ID] {
+			for _, c := range all {
+				if c.Active() && m.closed(c) == "" && c.Path == f.Path() && !placed[c.ID] {
 					for k := range m.commentBoxLines(c, cw) {
 						unplaced = append(unplaced, srow{kind: rComment, sec: s, file: fi, cid: c.ID, cline: k})
 					}
@@ -270,16 +330,10 @@ func (m *reviewModel) buildRows() {
 	m.rows = rows
 	m.rowsWidth = cw
 	m.rowCache = nil
-	// Keep the cursor on the same file when possible.
-	if curFile != "" {
-		if i := m.fileIndex(curFile); i >= 0 {
-			if r := m.rowOfFile(i); r >= 0 {
-				if m.cursor < r || m.cursorFile() != i {
-					m.cursor = r
-				}
-			}
-		}
-	}
+	m.search.stale = true
+	m.rowFiles = m.files
+	// Keep the cursor on what it was on, at the same place on screen.
+	m.placeAnchor(anchor)
 	if !m.placed && m.rowsWidth > 0 {
 		// First layout: land on the first file rather than a section header.
 		for i, r := range m.rows {
@@ -291,7 +345,27 @@ func (m *reviewModel) buildRows() {
 		m.placed = true
 	}
 	m.cursor = clamp(m.cursor, 0, len(m.rows)-1)
-	m.ensureVisible()
+	m.keepInView()
+}
+
+// keepInView scrolls only as much as needed to keep the cursor on screen
+// (unlike ensureVisible, no margin of lines around it): after the rows
+// change, what's on screen stays where it is.
+func (m *reviewModel) keepInView() {
+	h := m.streamH()
+	if h <= 0 {
+		return
+	}
+	if m.cursor < m.top {
+		m.top = m.cursor
+	}
+	if m.cursor >= m.top+h {
+		m.top = m.cursor - h + 1
+	}
+	m.top = clamp(m.top, 0, max(len(m.rows)-h, 0))
+	if m.cursor == m.top && m.pinnedFile() >= 0 {
+		m.top-- // the pinned header covers the top row
+	}
 }
 
 func (m *reviewModel) rowOfFile(fi int) int {
@@ -329,6 +403,10 @@ func (m *reviewModel) ensureVisible() {
 		m.top = m.cursor - h + off + 1
 	}
 	m.top = clamp(m.top, 0, max(len(m.rows)-h, 0))
+	// The pinned file header covers the top row: keep the cursor below it.
+	if m.cursor == m.top && m.pinnedFile() >= 0 {
+		m.top--
+	}
 }
 
 // lineAt returns the diff line(s) under a row.
@@ -377,9 +455,18 @@ func (m *reviewModel) target(r srow) (side string, line int, ok bool) {
 
 // --- rendering ---
 
-func numW(f *diff.File) int {
+// numW is the width of a file's line numbers, for the hunks shown.
+func (m *reviewModel) numW(fi int) int {
+	w := numW(m.files[fi].Hunks)
+	if hs := m.hunksFor(fi); len(hs) > 0 {
+		w = max(w, numW(hs))
+	}
+	return w
+}
+
+func numW(hunks []diff.Hunk) int {
 	maxN := 0
-	for _, h := range f.Hunks {
+	for _, h := range hunks {
 		if v := h.OldStart + h.OldCount + 50; v > maxN {
 			maxN = v
 		}
@@ -443,7 +530,26 @@ func (m *reviewModel) renderStream(w, h int) []string {
 	for len(out) < h {
 		out = append(out, "")
 	}
+	// Scrolled into the middle of a file: keep its header pinned on top,
+	// so you always know which file you're in.
+	if fi := m.pinnedFile(); fi >= 0 && len(out) > 0 {
+		out[0] = " " + m.renderFileHeader(fi, w-1, false)
+	}
 	return out
+}
+
+// pinnedFile is the file whose header is pinned at the top of the Diff:
+// the file the top row belongs to, when its own header has scrolled off.
+// -1 when the top row is a header (or between files).
+func (m *reviewModel) pinnedFile() int {
+	if m.top <= 0 || m.top >= len(m.rows) {
+		return -1
+	}
+	r := m.rows[m.top]
+	if r.kind == rFile || r.kind == rSection || r.kind == rBlank || r.file < 0 {
+		return -1
+	}
+	return r.file
 }
 
 func (m *reviewModel) renderRow(i, w int) string {
@@ -476,7 +582,7 @@ func (m *reviewModel) renderRow(i, w int) string {
 	case rPair:
 		return marker + m.renderPair(r, w-1, curAny)
 	case rComment:
-		c := m.sess.Comment(r.cid)
+		c := m.comment(r.cid)
 		if c == nil {
 			return ""
 		}
@@ -487,6 +593,12 @@ func (m *reviewModel) renderRow(i, w int) string {
 		return ""
 	case rNote:
 		return marker + sDim.Italic(true).Render(fit("  "+r.text, w-1))
+	case rGap:
+		st := sCyan.Faint(true)
+		if cur {
+			st = st.Background(cCursorBg)
+		}
+		return marker + st.Render(fit("  "+m.gapText(r), w-1))
 	}
 	return ""
 }
@@ -503,8 +615,9 @@ func (m *reviewModel) renderSection(sec int, w int) string {
 	case secHidden:
 		st = stat{files: len(m.data.sections[secHidden])}
 		for _, fi := range m.data.sections[secHidden] {
-			st.add += m.files[fi].Additions
-			st.del += m.files[fi].Deletions
+			a, d := m.fileNums(m.files[fi])
+			st.add += a
+			st.del += d
 		}
 	}
 	label := fmt.Sprintf(" %s (%d) ", sectionNames[sec], st.files)
@@ -512,7 +625,7 @@ func (m *reviewModel) renderSection(sec int, w int) string {
 	if !m.sectionVisible(sec) {
 		switch sec {
 		case secReviewed:
-			line += sDim.Render("hidden · " + m.keys.key(aHideReviewed) + " to show ")
+			line += sDim.Render("hidden · enter to show ")
 		case secHidden:
 			line += sDim.Render("hidden · " + m.keys.key(aFilters) + " to manage ")
 		}
@@ -571,14 +684,24 @@ func (m *reviewModel) renderFileHeader(fi, w int, cur bool) string {
 	if m.sess.Updated[f.Path()] {
 		tags = append(tags, sYellow.Background(bg).Render(label("↻ updated", "↻")))
 	}
-	if n := m.sess.CommentCount(f.Path()); n > 0 {
-		tags = append(tags, sAccent2.Background(bg).Render(fmt.Sprintf("✎ %d", n)))
+	if t := m.watchTag(fi, compact); t != "" {
+		tags = append(tags, sDim.Background(bg).Render(t))
+	}
+	if n, st := m.commentMark(f.Path()); n > 0 {
+		tags = append(tags, st.Background(bg).Render(fmt.Sprintf("✎ %d", n)))
 	}
 	if r, ok := m.data.hidden[fi]; ok {
 		tags = append(tags, sDim.Background(bg).Render(label("filtered: "+r, "⊘")))
 	}
 	right := strings.Join(tags, base.Render("  ")) + base.Render(" ")
-	counts := sGreen.Background(bg).Render(fmt.Sprintf("+%d", f.Additions)) + base.Render(" ") + sRed.Background(bg).Render(fmt.Sprintf("−%d", f.Deletions))
+	adds, dels := f.Additions, f.Deletions
+	switch k, sd := m.since(fi); k {
+	case sinceReady: // what changed since watched
+		adds, dels = sd.file.Additions, sd.file.Deletions
+	case sinceSame, sinceLoading:
+		adds, dels = 0, 0
+	}
+	counts := sGreen.Background(bg).Render(fmt.Sprintf("+%d", adds)) + base.Render(" ") + sRed.Background(bg).Render(fmt.Sprintf("−%d", dels))
 	left := base.Render(" "+fold+" ") + lipgloss.NewStyle().Background(bg).Render(statusMark(f.Status)) + base.Render(" ")
 	avail := w - width(left) - width(counts) - width(right) - 3
 	nameS := sBold.Background(bg).Render(truncLeft(name, max(avail, 8)))
@@ -613,7 +736,7 @@ func (m *reviewModel) renderUnified(r srow, w int, cur bool) string {
 	f := m.files[r.file]
 	hunks := m.hunksFor(r.file)
 	l := hunks[r.hunk].Lines[r.idx]
-	nw := numW(f)
+	nw := m.numW(r.file)
 	bg := lineBg(l.Kind, cur)
 	gs := sFaint
 	if bg != "" {
@@ -641,7 +764,7 @@ func (m *reviewModel) renderPair(r srow, w int, cur bool) string {
 	f := m.files[r.file]
 	ps := m.pairsFor(r.file, r.hunk)
 	p := ps[r.idx]
-	nw := numW(f)
+	nw := m.numW(r.file)
 	half := (w - 1) / 2
 	rightW := w - 1 - half
 	side := func(l *diff.Line, isLeft bool, hw int) string {
@@ -716,8 +839,15 @@ func (m *reviewModel) codePart(path string, l diff.Line, cw int, bg lipgloss.Col
 		}
 		return m.hl.render(path, l.Text, w, bg, false)
 	}
+	if m.search.query != "" {
+		if rs := newPattern(m.search.query).ranges(l.Text); len(rs) > 0 {
+			c := m.curHit()
+			isCur := c != nil && c.Kind == l.Kind && c.OldNo == l.OldNo && c.NewNo == l.NewNo && c.Text == l.Text
+			full = func(w int) string { return m.hl.renderMarked(path, l, w, bg, rs, isCur) }
+		}
+	}
 	lw := runewidth.StringWidth(expandTabs(l.Text))
-	if m.sess.NoWrap || lw <= cw {
+	if !m.cfg.WrapLines || lw <= cw {
 		return full(cw)
 	}
 	piece := ansi.Cut(full(lw), k*cw, (k+1)*cw)
@@ -735,7 +865,7 @@ func (m *reviewModel) codePart(path string, l diff.Line, cw int, bg lipgloss.Col
 
 // lineRows is how many rows a line's code takes at width cw.
 func (m *reviewModel) lineRows(l *diff.Line, cw int) int {
-	if l == nil || m.sess.NoWrap || cw <= 0 {
+	if l == nil || !m.cfg.WrapLines || cw <= 0 {
 		return 1
 	}
 	lw := runewidth.StringWidth(expandTabs(l.Text))
@@ -744,11 +874,10 @@ func (m *reviewModel) lineRows(l *diff.Line, cw int) int {
 
 // wrapRows is how many rows a diff row needs in a stream of width w.
 func (m *reviewModel) wrapRows(r srow, w int) int {
-	if m.sess.NoWrap {
+	if !m.cfg.WrapLines {
 		return 1
 	}
-	f := m.files[r.file]
-	nw := numW(f)
+	nw := m.numW(r.file)
 	left, right := m.lineAt(r)
 	if r.kind == rLine {
 		l := left
@@ -783,7 +912,11 @@ func (m *reviewModel) onCursorLine(i int) bool {
 // commentBoxLines renders an inline comment box. The result is cached per
 // comment and width.
 func (m *reviewModel) commentBoxLines(c *session.Comment, w int) []string {
+	t := m.threadOf[c.ID]
 	key := fmt.Sprintf("%s|%d|%d|%s|%s|%s|%t", c.ID, w, len(c.Body), c.Status, c.Proposed, c.Error, c.Rewriting)
+	if t != nil {
+		key += fmt.Sprintf("|%t|%t|%d", t.Resolved, t.Outdated, len(t.Comments))
+	}
 	if l, ok := m.boxCache[key]; ok {
 		return l
 	}
@@ -792,12 +925,33 @@ func (m *reviewModel) commentBoxLines(c *session.Comment, w int) []string {
 	if bw < 20 {
 		bw = 20
 	}
+	pad := strings.Repeat(" ", indent)
+	who := c.Status
+	if c.Status == cRemote {
+		who = c.Source
+	}
+	// A resolved thread folds to one line; Enter opens it in Staged Comments.
+	if t != nil && t.Resolved {
+		head := sGreen.Render("─ ✓ resolved") + sDim.Render(" · "+who+fmt.Sprintf(" · L%d", c.Line))
+		if s := threadSummary(t); s != "" {
+			head += sDim.Render(" · " + s)
+		}
+		head += sFaint.Render(" · " + plainPreview(c.Body))
+		lines := []string{pad + trunc(head, bw)}
+		m.boxCache[key] = lines
+		return lines
+	}
 	bc := commentStatusStyle(c.Status)
 	head := fmt.Sprintf("─ ✎ %s", c.Status)
+	if c.Status == cRemote {
+		head = "─ " + c.Source + " · on GitHub"
+	}
 	if c.Severity != "" {
 		head += " · " + c.Severity
 	}
-	head += " · " + c.Source
+	if c.Status != cRemote {
+		head += " · " + c.Source
+	}
 	if c.StartLine > 0 {
 		head += fmt.Sprintf(" · L%d–%d", c.StartLine, c.Line)
 	} else {
@@ -812,7 +966,11 @@ func (m *reviewModel) commentBoxLines(c *session.Comment, w int) []string {
 	if c.Proposed != "" {
 		head += " · rewrite ready"
 	}
-	pad := strings.Repeat(" ", indent)
+	if t != nil {
+		if s := threadSummary(t); s != "" {
+			head += " · " + s
+		}
+	}
 	lines := []string{pad + bc.Render("╭"+trunc(head+" ", bw-1)+strings.Repeat("─", max(bw-1-width(head)-1, 0)))}
 	// Rendered as markdown, like on GitHub (glamour adds a 2-space margin).
 	body := m.md.render(c.Body, bw-1)
@@ -825,6 +983,23 @@ func (m *reviewModel) commentBoxLines(c *session.Comment, w int) []string {
 	}
 	if c.Error != "" {
 		lines = append(lines, pad+bc.Render("│ ")+sErr.Render(trunc("⚠ "+c.Error, bw-3)))
+	}
+	// A rewrite waiting for you, under the current text: y takes it, n drops it.
+	if c.Proposed != "" {
+		lines = append(lines, pad+bc.Render("│"), pad+bc.Render("│ ")+sAccent2.Bold(true).Render(trunc("↻ PROPOSED REWRITE", bw-3))+
+			sDim.Render(" · ")+sKey.Render(m.keys.key(aApprove))+sDim.Render(" accept · ")+sKey.Render(m.keys.key(aReject))+sDim.Render(" reject"))
+		prop := m.md.render(c.Proposed, bw-1)
+		if len(prop) > maxBody {
+			prop = append(prop[:maxBody], sDim.Render("  … ("+m.keys.key(aComments)+" to read it all)"))
+		}
+		for _, l := range prop {
+			lines = append(lines, pad+bc.Render("│")+trunc(l, bw-1))
+		}
+	}
+	if t != nil {
+		if r := latestReply(t); r != "" {
+			lines = append(lines, pad+bc.Render("│ ")+sDim.Render(trunc(r, bw-3)))
+		}
 	}
 	lines = append(lines, pad+bc.Render("╰"+strings.Repeat("─", max(bw-1, 0))))
 	if len(m.boxCache) > 5000 {

@@ -30,6 +30,18 @@ type Config struct {
 	AllowTools      []string `toml:"allow_tools"` // more Claude permission rules, e.g. "Bash(npm test:*)"
 	CodexArgs       []string `toml:"codex_args"`
 	ClipboardCmd    string   `toml:"clipboard_cmd"` // overrides clipboard detection
+	UpdateCheck     bool     `toml:"update_check"`  // look for a new peak release once a day
+	WrapLines       bool     `toml:"wrap_lines"`    // wrap long diff lines (false: cut at the edge)
+	// Assist: make the Summary (each file's note and review, the PR's
+	// brief and review order) in the background. false: never.
+	Assist bool `toml:"assist"`
+	// Buddy: Peeker, the small head in the top right corner that shows
+	// what peak is doing. false: hide it.
+	Buddy bool `toml:"buddy"`
+
+	// QuickQuestions replace the built-in quick asks (1, 2, 3 in the Assist
+	// box) when set: [[quick_question]] name = "…" prompt = "…".
+	QuickQuestions []QuickQuestion `toml:"quick_question"`
 
 	// Filter presets switched on in new sessions.
 	DefaultPresets []string `toml:"default_presets"`
@@ -41,6 +53,13 @@ type Config struct {
 	Keys map[string][]string `toml:"keys"`
 
 	path string
+}
+
+// QuickQuestion is one quick ask: its name in the hint line and the
+// question sent. peak adds what you're looking at around it.
+type QuickQuestion struct {
+	Name   string `toml:"name"`
+	Prompt string `toml:"prompt"`
 }
 
 // RepoConfig holds per-repository settings.
@@ -84,6 +103,10 @@ func (c *Config) Agent(agent string) (model, effort string) {
 func Default() *Config {
 	return &Config{
 		DefaultAgent:    "codex",
+		UpdateCheck:     true,
+		WrapLines:       true,
+		Assist:          true,
+		Buddy:           true,
 		RepoAccess:      true,
 		Layout:          "auto",
 		AgentPanelWidth: 34,

@@ -147,20 +147,20 @@ func (o *editOverlay) view(m *reviewModel, w, h int) []string {
 		}
 		return question("Nothing written. Close without a comment?", "close", "keep editing")
 	}
-	hint := mode.String()
+	hint := sDim.Render(mode.String())
 	if p := o.ed.Pending(); p != "" {
-		hint += " " + p
+		hint += sDim.Render(" " + p)
 	}
 	switch mode {
 	case vimedit.Insert:
-		hint += " · enter new line · esc normal mode"
+		hint += "  " + keyHint("enter", "new line", "esc", "normal mode")
 	case vimedit.Normal:
-		hint += " · enter save · esc close"
+		hint += "  " + keyHint("enter", "save", "esc", "close")
 	default:
-		hint += " · esc back"
+		hint += "  " + keyHint("esc", "back")
 	}
 	// ctrl+s works in every mode: say so on the right.
-	save := "ctrl+s save"
+	save := keyHint("ctrl+s", "save")
 	if gap := bw - 4 - width(hint) - width(save); gap >= 2 {
 		hint += strings.Repeat(" ", gap) + save
 	}

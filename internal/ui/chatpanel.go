@@ -93,6 +93,14 @@ func (m *reviewModel) chatLines(w int) ([]string, []int) {
 		if t.Ref != nil && t.Kind != session.KReview {
 			ref = " " + sChipDim.Render(trunc(t.Ref.Label(), w-12))
 		}
+		switch {
+		case t.Title != "": // a quick ask: its name, not the prompt it sent
+			label := "⚡ Quick Ask"
+			if t.Ref != nil {
+				label += " · " + t.Ref.Label()
+			}
+			ref = " " + sChipDim.Render(trunc(label, w-12))
+		}
 		switch t.Kind {
 		case session.KComments:
 			ref = " " + sChipDim.Render("✎ comments")
@@ -102,8 +110,12 @@ func (m *reviewModel) chatLines(w int) ([]string, []int) {
 			ref = " " + sChipDim.Render("opening review")
 		}
 		add(who + ref)
-		for _, l := range wrapText(t.Question, w-4) {
-			add("  " + m.styleRefs(l, sFg))
+		if t.Title != "" {
+			add("  " + sDim.Italic(true).Render(trunc(t.Title, w-4)))
+		} else {
+			for _, l := range wrapText(t.Question, w-4) {
+				add("  " + m.styleRefs(l, sFg))
+			}
 		}
 		add("")
 
@@ -136,8 +148,10 @@ func (m *reviewModel) chatLines(w int) ([]string, []int) {
 				retry = sDim.Render(" · ") + sKey.Render(m.keys.key(aRetry)) + sDim.Render(" retry")
 			}
 			add(head + sErr.Render(" · "+t.Status) + retry)
-			for _, l := range wrapText(t.Error, w-3) {
-				add(" " + sErr.Render(l))
+			if t.Error != t.Status { // a cancel's message is just "cancelled"
+				for _, l := range wrapText(t.Error, w-3) {
+					add(" " + sErr.Render(l))
+				}
 			}
 		case session.TDone:
 			add(head)
@@ -273,7 +287,7 @@ func (m *reviewModel) chatKey(k string) (tea.Cmd, bool) {
 	case km.is(k, aSelect):
 		// enter shows the message's @ref in the diff; with nothing to show,
 		// it starts typing.
-		if t != nil && t.Ref != nil && t.Ref.Kind == "file" {
+		if t != nil && t.Ref != nil && (t.Ref.Kind == "file" || t.Ref.Kind == "comment") {
 			if t.Ref.Start > 0 {
 				m.gotoLine(t.Ref.Path, t.Ref.Side, t.Ref.Start)
 			} else {
@@ -353,7 +367,7 @@ type chatHistory struct {
 func (m *reviewModel) sentMessages() []string {
 	var out []string
 	for _, t := range m.sess.Chat.Turns {
-		if t.Kind != session.KChat || strings.TrimSpace(t.Question) == "" {
+		if t.Kind != session.KChat || t.Title != "" || strings.TrimSpace(t.Question) == "" {
 			continue
 		}
 		if len(out) > 0 && out[len(out)-1] == t.Question {

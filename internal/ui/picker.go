@@ -16,6 +16,8 @@ import (
 	"github.com/strikeraryu/peak/internal/diff"
 	"github.com/strikeraryu/peak/internal/gh"
 	"github.com/strikeraryu/peak/internal/session"
+	"github.com/strikeraryu/peak/internal/update"
+	"github.com/strikeraryu/peak/internal/version"
 )
 
 type pickerMode int
@@ -25,6 +27,7 @@ const (
 	pmForm
 	pmCreating
 	pmConfirmDelete
+	pmConfirmTakeover // the session is open in another window: open it here?
 )
 
 const (
@@ -38,6 +41,7 @@ const (
 )
 
 type pickerModel struct {
+	pending  *sessionReadyMsg // waiting on "open it here?" (pmConfirmTakeover)
 	cfg      *config.Config
 	repoRoot string
 	repoName string
@@ -52,7 +56,8 @@ type pickerModel struct {
 	review      textinput.Model
 	agentName   string
 	repoAccess  bool
-	opening     bool // summary + review on start; off unless turned on
+	opening     bool   // make the Summary in the background (config: assist)
+	newVersion  string // a newer peak release, shown on the list ("" none)
 	field       int
 	completions []string
 	err         string
@@ -68,7 +73,7 @@ type Options struct {
 	ReviewMD string
 	Agent    string
 	Dir      string
-	Summary  bool // summary + review on start
+	Summary  bool // make the Summary in the background, even with assist = false
 }
 
 func newPicker(cfg *config.Config, opts Options) *pickerModel {
@@ -106,7 +111,7 @@ func newPicker(cfg *config.Config, opts Options) *pickerModel {
 	if opts.PR != "" {
 		p.pr.SetValue(opts.PR)
 	}
-	p.opening = opts.Summary
+	p.opening = cfg.Assist || opts.Summary
 	p.reload()
 	if len(p.sessions) == 0 || opts.PR != "" {
 		p.openForm()
@@ -240,10 +245,31 @@ func (p *pickerModel) focusField() {
 }
 
 type sessionReadyMsg struct {
-	sess  *session.Session
-	files []*diff.File
-	isNew bool
-	warn  string
+	sess     *session.Session
+	files    []*diff.File
+	isNew    bool
+	warn     string
+	takeover bool // open even though another window has it: that one stops saving
+}
+
+func (p *pickerModel) listed(id string) bool {
+	for _, s := range p.sessions {
+		if s.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// askTakeover asks before opening a session another window has open.
+func (p *pickerModel) askTakeover(msg sessionReadyMsg) {
+	p.pending = &msg
+	p.mode = pmConfirmTakeover
+	for i, s := range p.sessions {
+		if s.ID == msg.sess.ID {
+			p.sel = i
+		}
+	}
 }
 
 type sessionErrMsg struct{ err error }
@@ -355,7 +381,7 @@ func (p *pickerModel) create() tea.Cmd {
 		s.ReviewMD = reviewMD
 		s.Agent = agentName
 		s.RepoAccess = access
-		s.OpeningReview = opening
+		s.AssistOff = !opening
 		for _, name := range cfg.DefaultPresets {
 			s.Filters.Presets[name] = true
 		}
@@ -418,8 +444,19 @@ func (p *pickerModel) key(msg tea.KeyMsg) tea.Cmd {
 	switch p.mode {
 	case pmCreating:
 		return nil
+	case pmConfirmTakeover:
+		msg := p.pending
+		p.pending, p.mode = nil, pmList
+		if k == "y" && msg != nil {
+			msg.takeover = true
+			p.mode, p.status = pmCreating, "Opening session…"
+			return func() tea.Msg { return *msg }
+		}
+		return nil
 	case pmConfirmDelete:
-		if k == "y" && p.sel < len(p.sessions) {
+		if k == "y" && p.sel < len(p.sessions) && p.sessions[p.sel].OpenElsewhere() {
+			p.err = "this session is open in another peak window · close it there first"
+		} else if k == "y" && p.sel < len(p.sessions) {
 			if err := deleteSession(p.sessions[p.sel]); err != nil {
 				p.err = err.Error()
 			}
@@ -563,6 +600,14 @@ func ago(t time.Time) string {
 	return fmt.Sprintf("%dd ago", int(d.Hours()/24))
 }
 
+// setLatest notes the latest release: shown when it's newer than this peak.
+func (p *pickerModel) setLatest(tag string) {
+	p.newVersion = ""
+	if update.Newer(tag, version.Current()) {
+		p.newVersion = tag
+	}
+}
+
 func (p *pickerModel) view() []string {
 	w := min(p.width-4, 100)
 	if w < 40 {
@@ -579,12 +624,20 @@ func (p *pickerModel) view() []string {
 		body = append(body, sErr.Render(p.repoErr))
 	}
 	body = append(body, "")
+	// A newer peak: on the list and on the new-session form (which is what
+	// you see first when a repo has no sessions yet).
+	if p.newVersion != "" && p.mode != pmCreating {
+		body = append(body, sYellow.Render("✨ "+p.newVersion+" available")+sDim.Render(" · run ")+sKey.Render("peak update"), "")
+	}
 
 	switch p.mode {
 	case pmCreating:
 		body = append(body, sAccent.Render(spinFrames[p.spin%len(spinFrames)]+" ")+sFg.Render(p.status))
-	case pmList, pmConfirmDelete:
+	case pmList, pmConfirmDelete, pmConfirmTakeover:
 		body = append(body, sSection.Render("RECENT SESSIONS"), "")
+		if p.mode == pmConfirmTakeover && p.pending != nil && !p.listed(p.pending.sess.ID) {
+			body = append(body, sYellow.Render("#"+fmt.Sprint(p.pending.sess.Number)+" is open in another window. Open it here? That one stops saving.")+"  "+keyHint("y", "open here", "n", "cancel"), "")
+		}
 		for i, s := range p.sessions {
 			cur := "  "
 			if i == p.sel {
@@ -594,9 +647,15 @@ func (p *pickerModel) view() []string {
 			st := p.statuses[s.ID]
 			line1 := cur + statusTag(st) + " " + sBold.Render(fmt.Sprintf("#%d ", s.Number)) + sFg.Render(trunc(s.Title, w-49)) + "  " + bar(s.ProgressDone, s.ProgressTotal, 10) + " " + sDim.Render(prog)
 			notes := statusNotes(s, st)
+			if s.OpenElsewhere() {
+				notes = sYellow.Render("open in another window") + sDim.Render(" · ") + notes
+			}
 			line2 := "    " + notes + sDim.Render(trunc(fmt.Sprintf("%s · %s · %s · opened %s", s.Repo, s.Agent, s.URL, ago(s.LastOpened)), w-8-width(notes)))
-			if i == p.sel && p.mode == pmConfirmDelete {
+			switch {
+			case i == p.sel && p.mode == pmConfirmDelete:
 				line2 = "    " + sErr.Render("Delete this session and its notes? y / n")
+			case p.mode == pmConfirmTakeover && p.pending != nil && s.ID == p.pending.sess.ID:
+				line2 = "    " + sYellow.Render("Open in another window. Open it here? That one stops saving.") + "  " + keyHint("y", "open here", "n", "cancel")
 			}
 			body = append(body, line1, line2, "")
 		}
@@ -634,11 +693,11 @@ func (p *pickerModel) view() []string {
 		body = append(body, label(fAgent, "Agent")+" "+agentLine)
 		access := radio(p.repoAccess, "agent may read this repo") + "   " + radio(!p.repoAccess, "diff only")
 		body = append(body, label(fAccess, "Context")+" "+access)
-		check := sDim.Render("[ ] summary + review on start")
+		check := sDim.Render("[ ] AI Assist helps you review faster: Notes · Review · Suggestions")
 		if p.opening {
-			check = sAccent.Render("[x] summary + review on start")
+			check = sAccent.Render("[x] AI Assist helps you review faster: Notes · Review · Suggestions")
 		}
-		body = append(body, label(fOpening, "Opening")+" "+check)
+		body = append(body, label(fOpening, "Assist")+" "+check)
 		body = append(body, "")
 		btn := sChipDim.Render("Start review")
 		if p.field == fStart {
@@ -646,8 +705,10 @@ func (p *pickerModel) view() []string {
 		}
 		body = append(body, strings.Repeat(" ", 12)+btn)
 		if p.opening {
-			body = append(body, "", sDim.Render("On start, the explorer and diffs open right away. The agent writes a summary"),
-				sDim.Render("of the PR and runs your review.md as the chat's first message."))
+			body = append(body, "", sDim.Render("On start, the explorer and diffs open right away. Meanwhile Assist reads"),
+				sDim.Render("the PR: what it does, an order to review it in, a note on each file, and"),
+				sDim.Render("comments it suggests, checked against your review.md and the repo's docs."),
+				sDim.Render("Press a on any file for its note and quick questions."))
 		} else {
 			body = append(body, "", sDim.Render("On start, the explorer and diffs open right away, and the chat starts empty:"),
 				sDim.Render("ask the agent anything."))
@@ -659,16 +720,16 @@ func (p *pickerModel) view() []string {
 	footer := ""
 	switch p.mode {
 	case pmList:
-		footer = "j/k move · enter open · n new · d delete · q quit"
+		footer = keyHint("j/k", "move", "enter", "open", "n", "new", "d", "delete", "q", "quit")
 	case pmForm:
-		footer = "↑/↓ field · tab complete path · ←/→ toggle · enter next · ctrl+s start · esc back"
+		footer = keyHint("↑/↓", "field", "tab", "complete path", "←/→", "toggle", "enter", "next", "ctrl+s", "start", "esc", "back")
 	}
 	lines := []string{""}
 	for _, l := range body {
 		lines = append(lines, " "+l)
 	}
 	if footer != "" {
-		lines = append(lines, "", " "+sDim.Render(footer))
+		lines = append(lines, "", " "+footer)
 	}
 	lines = append(lines, "")
 	b := box("peak · PR review", lines, w, len(lines)+2, true)

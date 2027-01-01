@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/muesli/termenv"
 	"strings"
@@ -152,7 +153,8 @@ func TestMarkReviewedStaysPut(t *testing.T) {
 		t.Fatalf("cursor should move on to the next file to review, not follow the file to Reviewed (at %d, section %d)", fi, m.sectionOf(fi))
 	}
 
-	// In the explorer the cursor stays on the same row.
+	// In the explorer the cursor goes on to the next file, even when the
+	// folder it was in empties and the rows above it change.
 	m.focus = paneExplorer
 	for i, r := range m.erows {
 		if r.kind == eFile {
@@ -160,10 +162,24 @@ func TestMarkReviewedStaysPut(t *testing.T) {
 			break
 		}
 	}
-	row := m.expCursor
+	at := func() string {
+		r := m.erows[m.expCursor]
+		if r.node == nil {
+			return fmt.Sprintf("section %d", r.sec)
+		}
+		return r.node.path
+	}
+	moved := at()
+	want := ""
+	for i := m.expCursor + 1; i < len(m.erows); i++ {
+		if m.erows[i].kind == eFile {
+			want = m.erows[i].node.path
+			break
+		}
+	}
 	key(m, "r")
-	if m.expCursor != row {
-		t.Fatalf("explorer cursor should stay on row %d, now %d", row, m.expCursor)
+	if got := at(); got != want {
+		t.Fatalf("after r on %s the explorer cursor should be on %s, is on %s", moved, want, got)
 	}
 }
 
@@ -468,10 +484,136 @@ func TestDiffKey(t *testing.T) {
 		t.Fatal("D from the Agent panel should go to the Diff")
 	}
 	title := m.streamTitle(true)
-	if !strings.HasPrefix(ansi.Strip(title), "Diff · ") {
+	if !strings.HasPrefix(ansi.Strip(title), "Diff 1 │ Commits 2 │ Assist Summary 3") {
 		t.Fatalf("title: %q", ansi.Strip(title))
 	}
 	if !strings.Contains(title, sTitleKey.Render("D")) {
 		t.Fatal("the D in Diff should be highlighted")
 	}
+}
+
+func TestFileHeaderStaysPinned(t *testing.T) {
+	m := testModel(t, 160, 30)
+	m.focus = paneStream
+	// Find a file with enough rows to scroll into its middle.
+	first := -1
+	for i, r := range m.rows {
+		if r.kind == rFile {
+			first = i
+			break
+		}
+	}
+	if first < 0 {
+		t.Fatal("test data needs a file")
+	}
+	fi := m.rows[first].file
+	end := first + 1
+	for end < len(m.rows) && m.rows[end].kind != rFile && m.rows[end].kind != rSection {
+		end++
+	}
+	if end-first < 8 {
+		t.Skip("first file too short to scroll into")
+	}
+	path := m.files[fi].Path()
+	m.top, m.cursor = first+4, first+6
+	lines := m.renderStream(150, 20)
+	if !strings.Contains(ansi.Strip(lines[0]), path) {
+		t.Fatalf("scrolled into %s: its header should be pinned on top: %q", path, ansi.Strip(lines[0]))
+	}
+	// At the header itself, nothing extra is pinned.
+	m.top = first
+	if fi2 := m.pinnedFile(); fi2 != -1 {
+		t.Fatalf("header visible: no pin, got %d", fi2)
+	}
+	// The cursor is never hidden under the pinned header.
+	m.top, m.cursor = first+4, first+4
+	m.ensureVisible()
+	if m.cursor == m.top && m.pinnedFile() >= 0 {
+		t.Fatal("cursor under the pinned header")
+	}
+}
+
+func TestExplorerCursorAfterReview(t *testing.T) {
+	setup := func() *reviewModel {
+		m := testModel(t, 220, 50)
+		m.sess.Filters.Off = true
+		m.invalidate()
+		m.focus = paneExplorer
+		return m
+	}
+	rowOf := func(m *reviewModel, kind expKind, path string) int {
+		for i, r := range m.erows {
+			if r.kind == kind && r.sec == secToReview && r.node.path == path {
+				return i
+			}
+		}
+		t.Fatalf("no row %s", path)
+		return -1
+	}
+	at := func(m *reviewModel) string {
+		r := m.erows[m.expCursor]
+		if r.node == nil {
+			return fmt.Sprintf("section %d", r.sec)
+		}
+		return r.node.path
+	}
+	files := func(m *reviewModel) []string {
+		var out []string
+		for _, r := range m.erows {
+			if r.kind == eFile && r.sec == secToReview {
+				out = append(out, r.node.path)
+			}
+		}
+		return out
+	}
+
+	t.Run("last file goes back to the one before", func(t *testing.T) {
+		m := setup()
+		fs := files(m)
+		m.expCursor = rowOf(m, eFile, fs[len(fs)-1])
+		key(m, "r")
+		if got := at(m); got != fs[len(fs)-2] {
+			t.Fatalf("on %s, want %s", got, fs[len(fs)-2])
+		}
+	})
+	t.Run("r on a folder goes to the next file", func(t *testing.T) {
+		m := setup()
+		fs := files(m)
+		dir := m.erows[rowOf(m, eFile, fs[0])-1].node.path // the first file's folder
+		var next string
+		for _, f := range fs {
+			if !strings.HasPrefix(f, dir+"/") {
+				next = f
+				break
+			}
+		}
+		m.expCursor = rowOf(m, eDir, dir)
+		key(m, "r")
+		if got := at(m); got != next {
+			t.Fatalf("on %s, want %s", got, next)
+		}
+	})
+	t.Run("a collapsed folder is the next item", func(t *testing.T) {
+		m := setup()
+		m.collapsed[collapseKey(secToReview, "pkg/cmdutil")] = true
+		m.buildExplorer()
+		m.expCursor = rowOf(m, eDir, "pkg/cmdutil") - 1 // the file just above it
+		if m.erows[m.expCursor].kind != eFile {
+			t.Fatal("setup: expected a file above the folder")
+		}
+		key(m, "r")
+		if got := at(m); got != "pkg/cmdutil" {
+			t.Fatalf("on %s, want the collapsed pkg/cmdutil", got)
+		}
+	})
+	t.Run("u puts the cursor back", func(t *testing.T) {
+		m := setup()
+		fs := files(m)
+		m.expCursor = rowOf(m, eFile, fs[0])
+		key(m, "r")
+		key(m, "u")
+		if got := at(m); got != fs[0] {
+			t.Fatalf("after u on %s, want %s", got, fs[0])
+		}
+	})
 }

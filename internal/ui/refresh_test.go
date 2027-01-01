@@ -126,8 +126,8 @@ func TestWatchFilesComeBackUpdated(t *testing.T) {
 	}
 
 	m.applyRefresh(refreshMsg{pr: &gh.PR{HeadRefOid: "newhead2", BaseRefOid: "base"}, diff: newDiff + same})
-	if m.sess.State("a.go") != session.Unreviewed || !m.sess.Updated["a.go"] {
-		t.Fatal("a changed Watch file should be back in To review, tagged updated")
+	if m.sess.State("a.go") != session.Watch || !m.sess.Updated["a.go"] {
+		t.Fatal("a changed Watch file should stay in Watch, tagged updated")
 	}
 	if m.sess.State("c.go") != session.Watch || m.sess.Updated["c.go"] {
 		t.Fatal("an unchanged Watch file should stay in Watch, untagged")
@@ -149,7 +149,7 @@ func TestWatchFilesComeBackUpdated(t *testing.T) {
 		t.Fatal("r should mark it reviewed and clear the tag")
 	}
 	key(m, "u")
-	if m.sess.State("a.go") != session.Unreviewed || !m.sess.Updated["a.go"] {
+	if m.sess.State("a.go") != session.Watch || !m.sess.Updated["a.go"] {
 		t.Fatal("u should bring back the state and the tag")
 	}
 }

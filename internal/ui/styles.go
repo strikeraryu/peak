@@ -56,6 +56,12 @@ func commentStatusStyle(st string) lipgloss.Style {
 		return sAccent
 	case "posting":
 		return sYellow
+	case cRemote:
+		return sDim
+	case gOutdated:
+		return sYellow
+	case gResolved:
+		return sGreen
 	}
 	return sAccent2
 }

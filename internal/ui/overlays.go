@@ -17,6 +17,16 @@ type overlay interface {
 	view(m *reviewModel, w, h int) []string
 }
 
+// keyHint renders "key label" pairs the way the hint bar does: the key in
+// colour, its label grey.
+func keyHint(pairs ...string) string {
+	var parts []string
+	for i := 0; i+1 < len(pairs); i += 2 {
+		parts = append(parts, sKey.Render(pairs[i])+" "+sDim.Render(pairs[i+1]))
+	}
+	return strings.Join(parts, "  ")
+}
+
 func modal(title string, body []string, w int, footer string) []string {
 	inner := w - 4
 	lines := []string{""}
@@ -100,7 +110,7 @@ func (o *helpOverlay) view(m *reviewModel, w, h int) []string {
 	maxH := h - 6
 	o.scroll = clamp(o.scroll, 0, max(len(body)-maxH, 0))
 	end := min(o.scroll+maxH, len(body))
-	return modal("Keys", body[o.scroll:end], bw, "j/k scroll · any other key closes")
+	return modal("Keys", body[o.scroll:end], bw, keyHint("j/k", "scroll")+sDim.Render("  any other key closes"))
 }
 
 // --- filters ---
@@ -252,15 +262,20 @@ func (o *filterOverlay) view(m *reviewModel, w, h int) []string {
 		show = "on"
 	}
 	body = append(body, "", sDim.Render(fmt.Sprintf("Hidden files: %d · show them in a FILTERED OUT section: %s", len(m.data.sections[secHidden]), show)))
-	return modal("Noise filters", body, bw, "space toggle · a add glob · d delete · h show hidden · s save as repo default · esc close")
+	return modal("Noise filters", body, bw, keyHint("space", "toggle", "a", "add glob", "d", "delete", "h", "show hidden", "s", "save as repo default", "esc", "close"))
 }
 
 // --- ask with a reference ---
 
+// The Assist box (a): Ask (a question, or a quick ask, about what you're
+// looking at), and below it the summary of the file or folder: what it
+// does, and what the PR changed in it.
 type askOverlay struct {
 	input textinput.Model
 	refs  []session.Ref
 	sel   int
+	path  string // the file the box is about ("" for none)
+	dir   string // or the folder (opened on a folder in Explore)
 }
 
 // newAskOverlay offers references to what the reviewer is looking at: the
@@ -288,11 +303,22 @@ func newAskOverlay(m *reviewModel) *askOverlay {
 			path = m.files[r.node.file].Path()
 		case eDir:
 			add(session.Ref{Kind: "dir", Path: r.node.path})
+			o.dir = r.node.path
 		}
 	} else if m.view == viewStream && m.cursor < len(m.rows) {
 		r := m.rows[m.cursor]
 		if r.file >= 0 {
 			path = m.files[r.file].Path()
+			// The comment under the cursor first.
+			if r.kind == rComment {
+				if c := m.sess.Comment(r.cid); c != nil {
+					start, end := c.Line, 0
+					if c.StartLine > 0 && c.StartLine < c.Line {
+						start, end = c.StartLine, c.Line
+					}
+					add(session.Ref{Kind: "comment", Path: c.Path, Start: start, End: end, Side: c.Side, Comment: c.ID})
+				}
+			}
 			// Selected range first, then the cursor line.
 			if m.visual >= 0 && m.visual != m.cursor {
 				a, b := m.visual, m.cursor
@@ -301,18 +327,19 @@ func newAskOverlay(m *reviewModel) *askOverlay {
 				}
 				s1, l1, ok1 := m.target(m.rows[a])
 				s2, l2, ok2 := m.target(m.rows[b])
-				if ok1 && ok2 && s1 == s2 && m.rows[a].file == r.file && m.rows[b].file == r.file {
+				if ok1 && ok2 && s1 == s2 && m.rows[a].file == r.file && m.rows[b].file == r.file && !m.watchedSide(r.file, s1) {
 					if l1 > l2 {
 						l1, l2 = l2, l1
 					}
 					add(session.Ref{Kind: "file", Path: path, Start: l1, End: l2, Side: s1})
 				}
 			}
-			if side, line, ok := m.target(r); ok {
+			if side, line, ok := m.target(r); ok && !m.watchedSide(r.file, side) {
 				add(session.Ref{Kind: "file", Path: path, Start: line, Side: side})
 			}
 		}
 	}
+	o.path = path
 	if path != "" {
 		add(session.Ref{Kind: "file", Path: path})
 		if d := parentDir(path); d != "" {
@@ -352,6 +379,8 @@ func shortRefLabel(r session.Ref) string {
 			at += " (old)"
 		}
 		return kind + ": " + tail(r.Path) + at
+	case "comment":
+		return "Comment: " + tail(r.Path) + fmt.Sprintf(":%d", r.Start)
 	}
 	return "PR"
 }
@@ -382,11 +411,12 @@ func (o *askOverlay) update(m *reviewModel, msg tea.KeyMsg) (bool, tea.Cmd) {
 		m.visual = -1
 		m.ask(&ref, q)
 		return true, m.pump()
-	case "1", "2", "3":
-		if o.input.Value() == "" {
-			i := int(msg.String()[0] - '1')
+	case "1", "2", "3", "4", "5", "6", "7", "8", "9":
+		qs := m.quickQs()
+		if i := int(msg.String()[0] - '1'); o.input.Value() == "" && i < len(qs) {
 			m.visual = -1
-			m.ask(&ref, m.input().Quick(i, &ref))
+			note, standards := m.assistContext(ref.Path)
+			m.askQuick(&ref, qs[i].Name, m.input().QuickAsk(qs[i].Prompt, &ref, note, standards))
 			return true, m.pump()
 		}
 	}
@@ -434,20 +464,44 @@ func (o *askOverlay) view(m *reviewModel, w, h int) []string {
 	}
 	o.input.Width = bw - 8
 	body = append(body,
-		strings.Repeat(" ", lead+1)+sDim.Render("tab / shift+tab to change"),
 		"",
 		sAccent.Render("› ")+o.input.View(),
 		"",
 	)
-	if o.input.Value() == "" {
-		body = append(body, sDim.Render("quick: ")+sKey.Render("1")+" explain this   "+sKey.Render("2")+" summarize changes   "+sKey.Render("3")+" find problems", "")
+	qs := m.quickQs()
+	if o.input.Value() == "" && len(qs) > 0 {
+		var parts []string
+		for i, q := range qs {
+			parts = append(parts, sKey.Render(fmt.Sprint(i+1))+" "+q.Name)
+		}
+		quick := strings.Join(parts, sDim.Render(" · "))
+		if width(quick) > bw-6 { // short names when the box is narrow
+			parts = parts[:0]
+			for i, q := range qs {
+				parts = append(parts, sKey.Render(fmt.Sprint(i+1))+" "+trunc(q.Name, max((bw-6)/len(qs)-4, 6)))
+			}
+			quick = strings.Join(parts, " ")
+		}
+		body = append(body, quick, "")
 	}
-	note := "goes into the review chat, which already has the PR, your review.md and everything said so far"
+	note := "goes into the review chat, which has the PR, your review.md and everything said so far"
 	if m.runningTurn() != nil {
 		note = "the agent is busy · this will be sent right after the current answer"
 	}
 	body = append(body, sDim.Render(trunc(note, bw-6)))
-	return modal("Ask", body, bw, "tab change ref · 1-3 quick ask · enter send · esc cancel")
+	if sum := m.assistBoxLines(o, bw-6, h-len(body)-12); len(sum) > 0 {
+		label := " File summary "
+		if o.path == "" {
+			label = " Folder summary "
+		}
+		body = append(body, "", sDim.Render("─"+label+strings.Repeat("─", max(bw-6-width(label)-1, 0))))
+		body = append(body, sum...)
+	}
+	keys := keyHint("tab", "change ref", "enter", "send", "esc", "close")
+	if len(qs) > 0 {
+		keys = keyHint("tab", "change ref", fmt.Sprintf("1-%d", len(qs)), "quick ask", "enter", "send", "esc", "close")
+	}
+	return modal("Assist", body, bw, keys)
 }
 
 // --- one-line input with presets ---
@@ -503,7 +557,7 @@ func (o *inputOverlay) view(m *reviewModel, w, h int) []string {
 			body = append(body, sKey.Render(fmt.Sprint(i+1))+" "+p)
 		}
 	}
-	return modal(o.title, body, bw, "enter send · esc cancel")
+	return modal(o.title, body, bw, keyHint("enter", "send", "esc", "cancel"))
 }
 
 // --- confirm ---
@@ -530,5 +584,5 @@ func (o *confirmOverlay) view(m *reviewModel, w, h int) []string {
 	for _, p := range strings.Split(o.text, "\n") {
 		body = append(body, wrapText(p, bw-6)...)
 	}
-	return modal(o.title, body, bw, "y confirm · n cancel")
+	return modal(o.title, body, bw, keyHint("y", "confirm", "n", "cancel"))
 }

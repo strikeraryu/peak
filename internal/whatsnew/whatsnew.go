@@ -4,14 +4,11 @@ package whatsnew
 
 import (
 	_ "embed"
-	"encoding/json"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 
-	"github.com/strikeraryu/peak/internal/session"
+	"github.com/strikeraryu/peak/internal/state"
 	"github.com/strikeraryu/peak/internal/version"
 )
 
@@ -87,33 +84,12 @@ func Since(entries []Entry, last, current string) []Entry {
 	return out
 }
 
-func statePath() string { return filepath.Join(session.Home(), "state.json") }
-
-func readState() map[string]any {
-	st := map[string]any{}
-	if b, err := os.ReadFile(statePath()); err == nil {
-		_ = json.Unmarshal(b, &st)
-	}
-	return st
-}
-
 // LastSeen is the version What's New was last shown (or skipped) for; "" if
 // never, e.g. on v0.1.0, which didn't keep it.
-func LastSeen() string {
-	v, _ := readState()["last_seen_version"].(string)
-	return v
-}
+func LastSeen() string { return state.String("last_seen_version") }
 
 // MarkSeen remembers v, so its highlights don't show again.
-func MarkSeen(v string) error {
-	st := readState()
-	st["last_seen_version"] = v
-	b, _ := json.MarshalIndent(st, "", "  ")
-	if err := os.MkdirAll(filepath.Dir(statePath()), 0o700); err != nil {
-		return err
-	}
-	return os.WriteFile(statePath(), append(b, '\n'), 0o600)
-}
+func MarkSeen(v string) error { return state.Set(map[string]string{"last_seen_version": v}) }
 
 // Pending is what to show now: the highlights since the last version seen,
 // for a release build that hasn't shown them yet. With nothing to show it

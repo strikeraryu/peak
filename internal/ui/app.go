@@ -1,11 +1,15 @@
 package ui
 
 import (
+	"context"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/strikeraryu/peak/internal/config"
+	"github.com/strikeraryu/peak/internal/update"
+	"github.com/strikeraryu/peak/internal/version"
 	"github.com/strikeraryu/peak/internal/whatsnew"
 )
 
@@ -23,18 +27,49 @@ type App struct {
 // NewApp builds the root model.
 func NewApp(cfg *config.Config, opts Options) *App {
 	a := &App{cfg: cfg, opts: opts, picker: newPicker(cfg, opts)}
-	if es := whatsnew.Pending(); len(es) > 0 {
+	if whatsnew.NewUser() {
+		a.news = &newsBox{welcome: whatsnew.Welcome()} // first time: the basics, not a changelog
+	} else if es := whatsnew.Pending(); len(es) > 0 {
 		a.news = &newsBox{entries: es}
 	}
+	if checkUpdates(cfg) {
+		a.picker.setLatest(update.Known()) // from the last check: no waiting
+	}
 	return a
+}
+
+// checkUpdates: release builds look for new versions unless turned off.
+// Dev builds never do.
+func checkUpdates(cfg *config.Config) bool {
+	return cfg.UpdateCheck && whatsnew.Release(version.Current())
+}
+
+// updateFoundMsg is the latest release, from the background check.
+type updateFoundMsg struct{ tag string }
+
+// lookForUpdate asks GitHub for the latest release, at most once a day, in
+// the background. Offline or failing, it says nothing.
+func (a *App) lookForUpdate() tea.Cmd {
+	if !checkUpdates(a.cfg) || !update.Due(time.Now()) {
+		return nil
+	}
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		tag, err := update.Check(ctx, time.Now())
+		if err != nil {
+			return nil
+		}
+		return updateFoundMsg{tag}
+	}
 }
 
 // Init implements tea.Model.
 func (a *App) Init() tea.Cmd {
 	if a.opts.PR != "" && a.picker.repoRoot != "" {
-		return a.picker.submit()
+		return tea.Batch(a.picker.submit(), a.lookForUpdate())
 	}
-	return a.picker.refreshStatuses()
+	return tea.Batch(a.picker.refreshStatuses(), a.lookForUpdate())
 }
 
 // Update implements tea.Model.
@@ -49,6 +84,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 	}
 	switch msg := msg.(type) {
+	case updateFoundMsg:
+		a.picker.setLatest(msg.tag)
+		return a, nil
 	case tea.WindowSizeMsg:
 		a.width, a.height = msg.Width, msg.Height
 		a.picker.width, a.picker.height = msg.Width, msg.Height
@@ -57,6 +95,13 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return a, nil
 	case sessionReadyMsg:
+		if !msg.takeover && msg.sess.OpenElsewhere() {
+			a.picker.askTakeover(msg) // open here? the other window stops saving
+			return a, nil
+		}
+		if err := msg.sess.Lock(); err != nil && msg.warn == "" {
+			msg.warn = "couldn't mark the session as open here: " + err.Error()
+		}
 		if msg.isNew {
 			// Remember the repo and its review.md for next time.
 			rc := a.cfg.Repo(msg.sess.Repo)
@@ -80,8 +125,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		r.syncExplorer()
 		if msg.warn != "" {
 			r.flashErr(msg.warn)
-		} else if msg.isNew && msg.sess.OpeningReview {
-			r.flash("explorer and diffs are ready · the agent is writing the summary and review")
+		} else if msg.isNew && r.assistOn() {
+			r.flash("explorer and diffs are ready · Assist is reading the PR in the background")
 		} else if msg.isNew {
 			r.flash("explorer and diffs are ready · ask the agent anything in the chat")
 		}
@@ -91,6 +136,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 	if a.review != nil {
 		cmd := a.review.update(msg)
+		cmd = tea.Batch(cmd, a.review.buddySync())
 		if fi := a.review.cursorFile(); fi >= 0 {
 			a.review.sess.CursorFile = a.review.files[fi].Path()
 		}
@@ -118,7 +164,9 @@ func (a *App) shutdown() {
 	if r := a.review.run; r != nil && r.cancel != nil {
 		r.cancel()
 	}
+	a.review.assistStop()
 	a.review.save()
+	a.review.sess.Unlock()
 }
 
 // Shutdown is called after the program exits (e.g. on a signal).

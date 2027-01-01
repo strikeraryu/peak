@@ -204,6 +204,28 @@ func (in Input) RefBlock(r *session.Ref) string {
 		return ""
 	}
 	var b strings.Builder
+	if rg := in.S.Range; rg != nil {
+		from, to := rg.FromTo(in.S.HeadSHA)
+		switch {
+		case rg.Only:
+			fmt.Fprintf(&b, "I'm looking only at commit %s's changes (git diff %s %s).\n", short(rg.Commit), short(from), short(to))
+		case rg.After:
+			fmt.Fprintf(&b, "I'm looking at the changes after commit %s, where my last review was (git diff %s %s), not the whole PR.\n", short(rg.Commit), short(from), short(to))
+		default:
+			fmt.Fprintf(&b, "I'm looking at the changes from commit %s on (git diff %s %s), not the whole PR.\n", short(rg.Commit), short(from), short(to))
+		}
+	}
+	if r.Kind == "comment" {
+		fmt.Fprintf(&b, "I'm looking at a review comment on %s:%d.\n", r.Path, r.Start)
+		if c := in.S.Comment(r.Comment); c != nil {
+			b.WriteString("<comment>\n" + c.Body + "\n</comment>\n")
+		}
+		line := session.Ref{Kind: "file", Path: r.Path, Start: r.Start, End: r.End, Side: r.Side}
+		if sn := Snippet(in.fileByPath(r.Path), line); sn != "" {
+			b.WriteString("It's on this code:\n```\n" + sn + "```\n")
+		}
+		return b.String()
+	}
 	b.WriteString("I'm looking at " + r.Label() + "\n")
 	if r.Kind == "file" && r.Start > 0 {
 		if sn := Snippet(in.fileByPath(r.Path), *r); sn != "" {
@@ -213,49 +235,101 @@ func (in Input) RefBlock(r *session.Ref) string {
 	return b.String()
 }
 
-// Quick actions offered in the ask box.
-var QuickActions = []struct{ Label, Question string }{
-	{"explain this", ""}, // built by Quick, depends on whether the file is new
-	{"summarize changes", "Explain the changes this PR makes here: what behaviour was there before, what it does now, and why it was likely changed. Group them by intent as a short list, and call out anything risky or surprising."},
-	{"find problems", "Find problems here: bugs, edge cases, missing error handling, security or performance issues, and anything that breaks my review.md. For each, give path:line, why it matters, and a fix."},
+// QuickQ is one quick ask in the Assist box: its name and its question.
+// The config's [[quick_question]] list replaces the built-in ones.
+type QuickQ struct{ Name, Prompt string }
+
+// QuickBuiltin are the three questions reviewers ask most: understand it,
+// question whether it should be like this, then what could go wrong.
+var QuickBuiltin = []QuickQ{
+	{"How it works?", howItWorks},
+	{"Is it needed?", isItNeeded},
+	{"What it breaks?", whatItBreaks},
 }
 
-// Quick returns the question for quick action i about ref r.
-func (in Input) Quick(i int, r *session.Ref) string {
-	if i != 0 {
-		return QuickActions[i].Question
+// answerRules close every quick ask, custom ones too, so answers read the
+// same way. Length is steered by what to say, never capped.
+const answerRules = `How to answer:
+- First line: the answer in one plain sentence.
+- Then the points, the most important first. Each says what, where and why it matters.
+- Only what helps me review; as short as it can be while still complete.
+- Easy to read comes first, but keep every fact I need: what, where, why, what it affects, and any condition or limit. Cut repetition and filler, not information; if a point needs another short sentence to be clear, add it.
+- Plain words for someone new to this repo. Don't restate the code.
+- If you're not sure, say so.
+
+Format it in markdown so it's easy to scan in a narrow chat panel:
+- Each point is a numbered item whose first line is only a few bold words saying what it is. Under it, one short bullet per fact, then a last bullet with the locations as ` + "`path:line`" + ` in code (repo-relative, not links), joined with → when they're steps in order.
+- Leave a blank line between points. Use a short "###" heading only to group points when there are more than five or they fall into clear groups.
+- No tables, and no long paragraphs: never more than two sentences in a row.
+
+For example:
+
+The flag skips the auth check only for verify.
+
+1. **Reads the flag**
+   - ` + "`--no-auth`" + ` is read when the command starts, before any API call.
+   - ` + "`verify.go:130`" + `
+2. **Skips the check**
+   - With the flag set, the token check is skipped; without it nothing changes.
+   - ` + "`auth_check.go:21`" + ` → ` + "`auth_check.go:27`" + `
+`
+
+const howItWorks = `How does this work? Show me the path through the code, from where it starts to what comes out, as numbered steps with path:line. Say which steps this PR adds or changes, and in plain words what was different before. End with one line: does it match what the PR description says, and does it do anything the description doesn't mention? Only explain; don't raise problems or ask questions here.`
+
+const isItNeeded = `Is all of this needed, and is it done the right way? Look for: code, logs, files, checks or dependencies this PR doesn't need; things the repo already has (hooks, helpers, components, constants) that it should reuse; code in the wrong place or layer, or against my guidelines or the repo's standards; whether it fixes the real problem or only a symptom, and whether it looks temporary. Write each problem as a question to the author.`
+
+const whatItBreaks = `What could this break? Follow edge cases and unexpected inputs through the actual code, plus failure paths and behaviour that changes for existing callers. Give each risk as "when X happens, Y goes wrong", with its severity (blocker, major, minor), as a question to the author. Then one line on tests (what's covered, what isn't) and one line on deploy (migrations, config, compatibility, or "nothing needed").`
+
+// QuickAsk builds a quick ask's question. The chat puts what I'm looking at
+// first (RefBlock); then come the question, where the two versions of the
+// code are, what the Summary already knows about the file, the repo's
+// standards and the answer rules.
+func (in Input) QuickAsk(prompt string, r *session.Ref, note string, standards []session.AssistStandard) string {
+	q := strings.TrimSpace(prompt)
+	if r != nil && r.Kind == "file" && r.Start > 0 {
+		q += "\n\nFocus on the lines I'm looking at, using the rest of the file for context."
 	}
-	return in.explain(r)
+	if r != nil && r.Kind == "comment" {
+		q += "\n\nFocus on the review comment I'm looking at and the code it's on: answer about what the comment raises."
+	}
+	q += "\n\n" + in.versions(r)
+	if note != "" {
+		q += "\n\nWhat's already known about this file:\n" + note
+	}
+	if len(standards) > 0 {
+		var b strings.Builder
+		b.WriteString("\n\nThe repo's own standards that apply here:\n")
+		for _, x := range standards {
+			fmt.Fprintf(&b, "- %s", x.Text)
+			if x.Source != "" {
+				fmt.Fprintf(&b, " (%s)", x.Source)
+			}
+			b.WriteString("\n")
+		}
+		q += strings.TrimRight(b.String(), "\n")
+	}
+	return q + "\n\n" + answerRules
 }
 
-const explainExisting = "This file existed before the PR. First explain the file as it was before (the base version: %s): what it is for, what its main functions and types do, and how the rest of the codebase uses it. Then, separately, explain the behaviour this PR adds or changes in it (the PR version: %s). Keep the two parts clearly apart."
-const explainNew = "This file is new in this PR. Explain what it does: what it is for, its main functions and types, and where the rest of the code uses it (%s)."
-const explainDeleted = "This PR deletes this file. Explain what it did (%s), what used it, and what replaces it now, if anything."
-
-func (in Input) explain(r *session.Ref) string {
-	s := in.S
-	if r == nil || r.Kind != "file" {
-		return "Explain what this code is for, not just the diff. For files that existed before the PR: first explain what they did before (base version, under " + s.BaseDir() + "), then separately the behaviour this PR adds or changes (PR version, in your working directory). For files new in this PR: explain what they do. Also say what the folder or module as a whole is responsible for."
+// versions says where the agent finds the code before and after the PR.
+func (in Input) versions(r *session.Ref) string {
+	if r == nil || (r.Kind != "file" && r.Kind != "comment") {
+		return "Before is the base version, under " + in.S.BaseDir() + "; now is the PR version, in your working directory. For files new in this PR, just say what they do."
 	}
 	f := in.fileByPath(r.Path)
-	var q string
 	switch {
 	case f != nil && f.Status == diff.Added:
-		q = fmt.Sprintf(explainNew, in.headFile(r.Path))
+		return "This file is new in this PR: say what it does instead (" + in.headFile(r.Path) + ")."
 	case f != nil && f.Status == diff.Deleted:
-		q = fmt.Sprintf(explainDeleted, in.baseFile(r.Path))
-	default:
-		old := r.Path
-		if f != nil && f.OldPath != "" {
-			old = f.OldPath
-		}
-		q = fmt.Sprintf(explainExisting, in.baseFile(old), in.headFile(r.Path))
-		if old != r.Path {
-			q += " It was renamed from " + old + "."
-		}
+		return "This PR deletes this file: say what it did (" + in.baseFile(r.Path) + "), what used it, and what replaces it."
 	}
-	if r.Start > 0 {
-		q += " Focus on the lines I'm looking at and what they do, using the rest of the file for context."
+	old := r.Path
+	if f != nil && f.OldPath != "" {
+		old = f.OldPath
+	}
+	q := "Before: " + in.baseFile(old) + ". Now: " + in.headFile(r.Path) + "."
+	if old != r.Path {
+		q += " It was renamed from " + old + "."
 	}
 	return q
 }

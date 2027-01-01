@@ -229,7 +229,9 @@ func RemoteRepo(dir string) string {
 	return ""
 }
 
-var remoteRe = regexp.MustCompile(`github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$`)
+// remoteRe finds owner/name in a GitHub remote URL. The host may carry a
+// suffix, for SSH aliases like github.com-work (git@github.com-work:o/r).
+var remoteRe = regexp.MustCompile(`github\.com[^:/]*[:/]([^/]+)/([^/]+?)(?:\.git)?/?$`)
 
 func repoFromURL(u string) string {
 	if m := remoteRe.FindStringSubmatch(u); m != nil {
@@ -287,6 +289,50 @@ func FetchObjects(ctx context.Context, dir string, ref PRRef, pr *PR) error {
 		}
 	}
 	return nil
+}
+
+// KeepCommit points refs/peak/<pr>/watch/<sha> at a commit, so git's
+// cleanup keeps it after a force-push drops it from the branch. Peak uses it
+// for watch points; it never touches branches.
+func KeepCommit(ctx context.Context, dir string, number int, sha string) error {
+	if !HasObject(ctx, dir, sha) {
+		return fmt.Errorf("commit %s isn't here", sha)
+	}
+	_, err := run(ctx, dir, nil, "git", "update-ref", "refs/peak/"+strconv.Itoa(number)+"/watch/"+sha, sha)
+	return err
+}
+
+// FileDiff is the diff of one file between two commits (with renames), and
+// whether from is no longer an ancestor of to (a rebase or force-push).
+func FileDiff(ctx context.Context, dir, from, to, path string) (text string, rebased bool, err error) {
+	for _, sha := range []string{from, to} {
+		if !HasObject(ctx, dir, sha) {
+			return "", false, fmt.Errorf("can't find commit %s", short(sha))
+		}
+	}
+	out, err := run(ctx, dir, nil, "git", "diff", "--no-color", "--no-ext-diff", from, to, "--", path)
+	if err != nil {
+		return "", false, err
+	}
+	_, aerr := run(ctx, dir, nil, "git", "merge-base", "--is-ancestor", from, to)
+	return string(out), aerr != nil, nil
+}
+
+// RangeDiff is the whole diff between two commits, every file in one git
+// call: showing a range this way is quick even when it changed many files.
+func RangeDiff(ctx context.Context, dir, from, to string) (string, error) {
+	out, err := run(ctx, dir, nil, "git", "diff", "--no-color", "--no-ext-diff", from, to)
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+func short(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	return sha
 }
 
 // ShowFile returns the content of a file at a commit.

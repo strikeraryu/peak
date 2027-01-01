@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"path"
 	"sort"
 	"strings"
@@ -25,9 +26,13 @@ var sectionNames = []string{"TO REVIEW", "WATCH", "REVIEWED", "FILTERED OUT"}
 type stat struct{ files, add, del int }
 
 func (s *stat) addFile(f *diff.File) {
+	s.addNums(f.Additions, f.Deletions)
+}
+
+func (s *stat) addNums(add, del int) {
 	s.files++
-	s.add += f.Additions
-	s.del += f.Deletions
+	s.add += add
+	s.del += del
 }
 
 // stats are the four summary lines.
@@ -41,7 +46,8 @@ type treeNode struct {
 	name     string // display name (compressed single-child dirs joined with /)
 	path     string // full path
 	isDir    bool
-	file     int // index into m.files when !isDir
+	step     bool // a step of the review order (Explore's Review order tab)
+	file     int  // index into m.files when !isDir
 	children []*treeNode
 	st       stat
 	done     int // reviewed files under this node (for progress)
@@ -72,31 +78,34 @@ func (m *reviewModel) recompute() {
 	var buckets [numSections][]int
 	for i, f := range m.files {
 		p := f.Path()
-		if !sc.Contains(p) {
+		if !sc.Contains(p) || !m.inRange(p) {
 			continue
 		}
-		d.stats.all.addFile(f)
+		d.stats.all.addNums(m.fileNums(f))
 		if r := m.hiddenReason(f); r != "" {
 			d.hidden[i] = r
 			d.stats.hiddenBy[r]++
 			buckets[secHidden] = append(buckets[secHidden], i)
 			continue
 		}
-		d.stats.filtered.addFile(f)
+		d.stats.filtered.addNums(m.fileNums(f))
 		switch m.sess.State(p) {
 		case session.Reviewed:
-			d.stats.reviewed.addFile(f)
+			d.stats.reviewed.addNums(m.fileNums(f))
 			buckets[secReviewed] = append(buckets[secReviewed], i)
 		case session.Watch:
-			d.stats.watch.addFile(f)
+			d.stats.watch.addNums(m.fileNums(f))
 			buckets[secWatch] = append(buckets[secWatch], i)
 		default:
-			d.stats.toReview.addFile(f)
+			d.stats.toReview.addNums(m.fileNums(f))
 			buckets[secToReview] = append(buckets[secToReview], i)
 		}
 	}
 	for s := 0; s < numSections; s++ {
 		t := m.buildTree(buckets[s])
+		if m.orderOn() && s != secHidden {
+			t = m.buildOrderTree(buckets[s])
+		}
 		d.trees[s] = t
 		var order []int
 		walkFiles(t, func(n *treeNode) { order = append(order, n.file) })
@@ -164,7 +173,7 @@ func (m *reviewModel) buildTree(idx []int) *treeNode {
 	finish = func(n *treeNode) {
 		if !n.isDir {
 			f := m.files[n.file]
-			n.st.addFile(f)
+			n.st.addNums(m.fileNums(f))
 			n.total = 1
 			if m.sess.State(f.Path()) == session.Reviewed {
 				n.done = 1
@@ -202,6 +211,76 @@ func (m *reviewModel) buildTree(idx []int) *treeNode {
 		}
 	}
 	compress(root)
+	return root
+}
+
+// orderOn: Explore (and so the Diff) follows the review order. It needs
+// Assist's review order; until there is one, files stay in folders.
+func (m *reviewModel) orderOn() bool {
+	return m.expOrder && m.reviewOrder() != nil
+}
+
+// reviewOrder is Assist's review order, if it has made one.
+func (m *reviewModel) reviewOrder() *session.AssistPR {
+	if m.as == nil || m.as.data.PR == nil || len(m.as.data.PR.Order) == 0 {
+		return nil
+	}
+	return m.as.data.PR
+}
+
+// buildOrderTree groups files by the steps of the review order, in order,
+// then Quick look, then any file the order doesn't name.
+func (m *reviewModel) buildOrderTree(idx []int) *treeNode {
+	pr := m.reviewOrder()
+	in := map[string]int{}
+	for _, i := range idx {
+		in[m.files[i].Path()] = i
+	}
+	root := &treeNode{isDir: true, file: -1}
+	placed := map[string]bool{}
+	group := func(name, key string, paths []string) {
+		n := &treeNode{name: name, path: key, isDir: true, step: true, file: -1}
+		for _, p := range paths {
+			i, ok := in[p]
+			if !ok || placed[p] {
+				continue
+			}
+			placed[p] = true
+			f := m.files[i]
+			leaf := &treeNode{name: path.Base(p), path: p, file: i, total: 1}
+			leaf.st.addNums(m.fileNums(f))
+			if m.sess.State(p) == session.Reviewed {
+				leaf.done = 1
+			}
+			n.children = append(n.children, leaf)
+			n.st.files++
+			n.st.add += leaf.st.add
+			n.st.del += leaf.st.del
+			n.done += leaf.done
+			n.total++
+		}
+		if len(n.children) > 0 {
+			root.children = append(root.children, n)
+			root.total += n.total
+			root.done += n.done
+		}
+	}
+	for i, st := range pr.Order {
+		group(fmt.Sprintf("%d  %s", i+1, st.Title), fmt.Sprintf("step:%d", i+1), st.Files)
+	}
+	var skim []string
+	for _, x := range pr.Skim {
+		skim = append(skim, x.Path)
+	}
+	group("Quick look", "step:quick", skim)
+	var rest []string
+	for _, i := range idx {
+		if p := m.files[i].Path(); !placed[p] {
+			rest = append(rest, p)
+		}
+	}
+	sort.Strings(rest)
+	group("Other files", "step:other", rest)
 	return root
 }
 

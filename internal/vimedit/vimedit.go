@@ -76,6 +76,11 @@ type Editor struct {
 	insLog   []string
 	insMoved bool
 
+	// insAt is where typing began (or the cursor last moved to with an
+	// arrow): vim's ctrl+u and ctrl+w stop there once.
+	insAt    Pos
+	insAtSet bool
+
 	shifts int // 3> in visual mode shifts three times
 
 	// OnYank, if set, gets every yanked text (y, yy, visual y).
@@ -179,6 +184,7 @@ func (e *Editor) InsertText(s string) {
 		return
 	}
 	e.insMoved = true // a paste isn't repeated by a count
+	e.markInsAt()
 	e.insertString(s)
 }
 
@@ -195,6 +201,8 @@ func (e *Editor) insertString(s string) {
 // ---- insert mode ----
 
 func (e *Editor) insertKey(k string) {
+	e.markInsAt()
+	defer e.keepInsAt()
 	if e.insCount > 1 && k != "esc" {
 		e.insLog = append(e.insLog, k)
 	}
@@ -218,6 +226,41 @@ func (e *Editor) insertKey(k string) {
 			e.lines = append(e.lines[:e.cur.Row], e.lines[e.cur.Row+1:]...)
 			e.cur = Pos{e.cur.Row - 1, col}
 		}
+	case "ctrl+w", "alt+backspace", "ctrl+u":
+		// ctrl+w (and option+backspace, as macOS text fields do) deletes
+		// the word before the cursor; ctrl+u everything before it on the
+		// line. At the start of a line they join it to the one above.
+		e.dropAutoIndentIfTyped()
+		if e.cur.Col == 0 {
+			if e.cur.Row > 0 {
+				prev := e.lines[e.cur.Row-1]
+				col := len(prev)
+				e.lines[e.cur.Row-1] = append(append([]rune{}, prev...), e.line()...)
+				e.lines = append(e.lines[:e.cur.Row], e.lines[e.cur.Row+1:]...)
+				e.cur = Pos{e.cur.Row - 1, col}
+			}
+			break
+		}
+		l := e.line()
+		from := 0
+		if k != "ctrl+u" {
+			from = e.cur.Col
+			for from > 0 && class(l[from-1]) == 0 {
+				from--
+			}
+			if from > 0 {
+				c := class(l[from-1])
+				for from > 0 && class(l[from-1]) == c {
+					from--
+				}
+			}
+		}
+		// vim (not option+backspace) stops once where this insert began.
+		if k != "alt+backspace" && e.insAt.Row == e.cur.Row && e.insAt.Col < e.cur.Col && e.insAt.Col > from {
+			from = e.insAt.Col
+		}
+		e.lines[e.cur.Row] = append(append([]rune{}, l[:from]...), l[e.cur.Col:]...)
+		e.cur.Col = from
 	case "delete":
 		l := e.line()
 		if e.cur.Col < len(l) {
@@ -242,9 +285,9 @@ func (e *Editor) insertKey(k string) {
 			e.dropAutoIndent()
 			e.moveIns(Pos{r, colAt(e.lines[r], sc)})
 		}
-	case "home":
+	case "home", "ctrl+a": // ctrl+a / ctrl+e as in macOS text fields (not vim's)
 		e.moveIns(Pos{e.cur.Row, 0})
-	case "end":
+	case "end", "ctrl+e":
 		e.moveIns(Pos{e.cur.Row, len(e.line())})
 	default:
 		rs := []rune(k)
@@ -266,6 +309,21 @@ func (e *Editor) moveIns(p Pos) {
 		e.insMoved = true
 	}
 	e.cur = p
+	e.insAt = p
+}
+
+// markInsAt records where typing began, at the first key of an insert.
+func (e *Editor) markInsAt() {
+	if !e.insAtSet {
+		e.insAt, e.insAtSet = e.cur, true
+	}
+}
+
+// keepInsAt moves the insert start back when deleting went past it.
+func (e *Editor) keepInsAt() {
+	if e.cur.Row < e.insAt.Row || (e.cur.Row == e.insAt.Row && e.cur.Col < e.insAt.Col) {
+		e.insAt = e.cur
+	}
 }
 
 func (e *Editor) insertRune(r rune) {
@@ -360,6 +418,7 @@ func (e *Editor) repeatInsert() {
 
 func (e *Editor) enterInsert() {
 	e.insCount, e.insKind, e.insLog, e.insMoved = 0, 0, nil, false
+	e.insAtSet = false
 	if e.insStart == nil {
 		s := e.snap()
 		e.insStart = &s

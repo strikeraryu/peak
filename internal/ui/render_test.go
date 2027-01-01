@@ -201,7 +201,7 @@ func TestApplyExpansion(t *testing.T) {
 	for i := range content {
 		content[i] = "line" + itoa(i+1)
 	}
-	out := applyExpansion(hunks, map[int]int{0: 3}, content)
+	out := applyExpansion(hunks, map[int]grow{0: {up: 3, down: 3}}, content)
 	ls := out[0].Lines
 	if len(ls) != 4+3+3 {
 		t.Fatalf("want 10 lines, got %d", len(ls))

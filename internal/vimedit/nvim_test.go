@@ -149,6 +149,17 @@ var cases = []tcase{
 	{name: "enter indent", text: "  foobar", at: Pos{0, 4}, keys: k("a<enter>x<esc>")},
 	{name: "backspace", text: "abc", at: Pos{0, 2}, keys: k("a<backspace><backspace><esc>")},
 	{name: "backspace joins", text: "ab\ncd", at: Pos{1, 0}, keys: k("i<backspace><esc>")},
+	{name: "ctrl+w word", text: "x", at: Pos{0, 0}, keys: k("A foo bar<ctrl+w><esc>")},
+	{name: "ctrl+w blanks then word", text: "x", at: Pos{0, 0}, keys: k("A foo bar   <ctrl+w><esc>")},
+	{name: "ctrl+w punctuation", text: "x", at: Pos{0, 0}, keys: k("A foo.bar()<ctrl+w><esc>")},
+	{name: "ctrl+w twice", text: "x", at: Pos{0, 0}, keys: k("A one two three<ctrl+w><ctrl+w><esc>")},
+	{name: "ctrl+w mid line", text: "x", at: Pos{0, 0}, keys: k("A alpha beta<left><left><ctrl+w><esc>")},
+	{name: "ctrl+u stops at insert start", text: "x", at: Pos{0, 0}, keys: k("A one two<ctrl+u><esc>")},
+	{name: "ctrl+u twice", text: "x", at: Pos{0, 0}, keys: k("A one two<ctrl+u><ctrl+u><esc>")},
+	{name: "ctrl+u nothing typed", text: "foo bar", at: Pos{0, 0}, keys: k("A<ctrl+u><esc>")},
+	{name: "ctrl+w crosses insert start", text: "foo", at: Pos{0, 0}, keys: k("A bar<ctrl+w><ctrl+w><ctrl+w><esc>")},
+	{name: "ctrl+w at line start joins", text: "ab\ncd", at: Pos{1, 0}, keys: k("i<ctrl+w><esc>")},
+	{name: "ctrl+w after arrow", text: "x", at: Pos{0, 0}, keys: k("A one two<left><ctrl+w><ctrl+w><esc>")},
 	{name: "esc moves left", text: "abc", at: Pos{0, 0}, keys: k("A<esc>")},
 
 	// visual
@@ -262,6 +273,10 @@ func vimKey(key string) string {
 		return `\<Tab>`
 	case "ctrl+r":
 		return `\<C-r>`
+	case "ctrl+w":
+		return `\<C-w>`
+	case "ctrl+u":
+		return `\<C-u>`
 	case "left", "right", "up", "down", "home", "end":
 		return `\<` + strings.ToUpper(key[:1]) + key[1:] + `>`
 	case `"`:
